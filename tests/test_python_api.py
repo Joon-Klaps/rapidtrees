@@ -1811,6 +1811,126 @@ class TestProgressCounter:
         assert "ProgressCounter" in r and "value=0" in r and "total=0" in r
 
 
+class TestCladeRefsFormat:
+    """Tests for `clade_format='clade_refs'` (format_version=2) across snapshot endpoints."""
+
+    @staticmethod
+    def _resolve_clade(clade_refs, col: int) -> tuple[int, ...]:
+        L = clade_refs["n_leaves"]
+        if col < L:
+            return (col,)
+        orders = np.frombuffer(clade_refs["leaf_orders"], dtype=np.uint32).reshape(
+            clade_refs["n_trees"], L
+        )
+        c_tree = np.frombuffer(clade_refs["clade_tree"], dtype=np.uint32)
+        c_start = np.frombuffer(clade_refs["clade_start"], dtype=np.uint32)
+        c_size = np.frombuffer(clade_refs["clade_size"], dtype=np.uint32)
+        i = col - L
+        t = int(c_tree[i] & 0x7FFF_FFFF)
+        lo = int(c_start[i])
+        hi = lo + int(c_size[i])
+        if c_tree[i] >> 31:
+            leaves = np.concatenate([orders[t, :lo], orders[t, hi:]])
+        else:
+            leaves = orders[t, lo:hi]
+        return tuple(sorted(int(x) for x in leaves))
+
+    @pytest.mark.parametrize("rooted", [False, True])
+    @pytest.mark.parametrize("lengths", [False, True])
+    def test_rf_clade_refs_matches_packed(self, rooted, lengths):
+        _, rf_v1, leaves_v1, n_v1, sp_v1, bip_v1 = (
+            rtd.pairwise_rf_with_snapshots_from_newick_iter(
+                FIXTURE_NAMES, iter(FIXTURE_TREES),
+                FIXTURE_TRANSLATE, FIXTURE_MAP_INDICES,
+                rooted=rooted, lengths=lengths, clade_format="packed",
+            )
+        )
+        _, rf_v2, leaves_v2, n_v2, sp_v2, refs = (
+            rtd.pairwise_rf_with_snapshots_from_newick_iter(
+                FIXTURE_NAMES, iter(FIXTURE_TREES),
+                FIXTURE_TRANSLATE, FIXTURE_MAP_INDICES,
+                rooted=rooted, lengths=lengths, clade_format="clade_refs",
+            )
+        )
+
+        assert rf_v2 == rf_v1
+        assert leaves_v2 == leaves_v1
+        assert n_v2 == n_v1
+        assert sp_v2["format_version"] == 2
+        assert refs["encoding"] == "clade_refs"
+        assert refs["n_trees"] == len(FIXTURE_TREES)
+        assert refs["n_leaves"] == len(leaves_v2)
+
+        L = len(leaves_v1)
+        bpb = (L + 7) // 8
+        bip_bits = np.unpackbits(
+            np.frombuffer(bip_v1, dtype=np.uint8).reshape(n_v1, bpb),
+            axis=1, bitorder="little",
+        )[:, :L]
+
+        off1 = np.frombuffer(sp_v1["row_offsets"], dtype=np.uint64)
+        col1 = np.frombuffer(sp_v1["column_indices"], dtype=np.uint32)
+        off2 = np.frombuffer(sp_v2["row_offsets"], dtype=np.uint64)
+        col2 = np.frombuffer(sp_v2["column_indices"], dtype=np.uint32)
+        len1 = np.frombuffer(sp_v1["lengths"], dtype=np.float64) if lengths else None
+        len2 = np.frombuffer(sp_v2["lengths"], dtype=np.float64) if lengths else None
+
+        for t in range(len(FIXTURE_TREES)):
+            r2 = col2[off2[t]:off2[t + 1]]
+            assert list(r2[:L]) == list(range(L))
+            assert np.all(r2[1:] > r2[:-1])
+
+            if lengths:
+                got = {
+                    self._resolve_clade(refs, int(c)): float(v)
+                    for c, v in zip(r2, len2[off2[t]:off2[t + 1]])
+                }
+                want = {
+                    tuple(int(x) for x in np.flatnonzero(bip_bits[c])): float(v)
+                    for c, v in zip(col1[off1[t]:off1[t + 1]], len1[off1[t]:off1[t + 1]])
+                }
+            else:
+                got = {self._resolve_clade(refs, int(c)) for c in r2}
+                want = {
+                    tuple(int(x) for x in np.flatnonzero(bip_bits[c]))
+                    for c in col1[off1[t]:off1[t + 1]]
+                }
+            assert got == want
+
+    @pytest.mark.parametrize(
+        "func_name",
+        [
+            "pairwise_wrf_with_snapshots_from_newick_iter",
+            "pairwise_kf_with_snapshots_from_newick_iter",
+        ],
+    )
+    def test_weighted_clade_refs_matches_packed(self, func_name):
+        func = getattr(rtd, func_name)
+        _, mat1, _, n1, sp1, _ = func(
+            FIXTURE_NAMES, iter(FIXTURE_TREES),
+            FIXTURE_TRANSLATE, FIXTURE_MAP_INDICES,
+            clade_format="packed",
+        )
+        _, mat2, _, n2, sp2, refs = func(
+            FIXTURE_NAMES, iter(FIXTURE_TREES),
+            FIXTURE_TRANSLATE, FIXTURE_MAP_INDICES,
+            clade_format="clade_refs",
+        )
+        assert mat2 == mat1
+        assert n2 == n1
+        assert sp2["format_version"] == 2
+        assert "lengths" in sp2
+        assert refs["encoding"] == "clade_refs"
+
+    def test_invalid_clade_format_raises_value_error(self):
+        with pytest.raises(ValueError, match="clade_format"):
+            rtd.pairwise_rf_with_snapshots_from_newick_iter(
+                FIXTURE_NAMES, iter(FIXTURE_TREES),
+                FIXTURE_TRANSLATE, FIXTURE_MAP_INDICES,
+                clade_format="unknown",
+            )
+
+
 if __name__ == "__main__":
     # Allow running tests directly
     pytest.main([__file__, "-v"])
