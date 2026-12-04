@@ -9,7 +9,6 @@
 //! `leaf_order` — that run is how [`Snapshot::push_canonical`] recovers a
 //! split's leaf set later, once per *distinct* split.
 
-use super::clades::CladeTable;
 use super::fingerprint::Fingerprint;
 
 /// One edge of a tree, identified by a fingerprint instead of a leaf set.
@@ -56,36 +55,41 @@ pub(crate) struct Snapshot {
     /// contiguous run, so `leaf_order[first..first + size]` is a part's leaves.
     pub(crate) leaf_order: Vec<u32>,
 
+    /// Position of taxon `0` inside `leaf_order`, allowing O(1) canonical-side
+    /// checks (`first <= leaf0_pos && leaf0_pos < first + size`).
+    pub(crate) leaf0_pos: u32,
+
     /// `u64` words needed to bit-pack one leaf set, for the export format.
     pub(crate) words: usize,
 }
 
 impl Snapshot {
-    /// Append one part's canonical leaf set to `table`.
-    ///
-    /// The canonical side is the one without leaf 0, and taking the complement
-    /// costs no set arithmetic: leaves are numbered in traversal order, so a
-    /// subtree owns a contiguous run of `leaf_order` and everything *else* is
-    /// simply the rest of the array.
-    ///
-    /// A pendant edge is kept as-is, leaf 0 or not — its complement was merged
-    /// into it, so no other occurrence can disagree about which side is canonical.
-    pub(super) fn push_canonical(&self, part: &Part, rooted_mode: bool, table: &mut CladeTable) {
+    /// Whether `part`'s canonical leaf set is the complement of its contiguous
+    /// run in `leaf_order` (unrooted internal splits whose run contains leaf 0).
+    #[inline]
+    pub(super) fn is_inverted(&self, part: &Part, rooted_mode: bool) -> bool {
+        !rooted_mode
+            && part.size > 1
+            && part.first <= self.leaf0_pos
+            && self.leaf0_pos < part.first + part.size
+    }
+
+    /// Materialise one part's canonical leaf set in ascending order.
+    #[cfg(test)]
+    pub(super) fn canonical_leaves(&self, part: &Part, rooted_mode: bool) -> Vec<u32> {
         let (lo, hi) = (
             part.first as usize,
             part.first as usize + part.size as usize,
         );
-        let run = &self.leaf_order[lo..hi];
-
-        if !rooted_mode && part.size > 1 && run.contains(&0) {
-            table.push(
-                self.leaf_order[..lo]
-                    .iter()
-                    .chain(&self.leaf_order[hi..])
-                    .copied(),
-            );
+        let mut leaves = if self.is_inverted(part, rooted_mode) {
+            let mut out = Vec::with_capacity(self.leaf_order.len() - (hi - lo));
+            out.extend_from_slice(&self.leaf_order[..lo]);
+            out.extend_from_slice(&self.leaf_order[hi..]);
+            out
         } else {
-            table.push(run.iter().copied());
-        }
+            self.leaf_order[lo..hi].to_vec()
+        };
+        leaves.sort_unstable();
+        leaves
     }
 }

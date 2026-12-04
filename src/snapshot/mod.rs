@@ -42,7 +42,7 @@ use intern::Interner;
 pub(crate) use intern::InternSnap;
 
 use crate::par::*;
-use clades::CladeTable;
+use clades::CladeRefTable;
 use std::collections::HashMap;
 
 /// Bytes of tree text and raw parts parsed per chunk; see
@@ -69,9 +69,9 @@ const CHUNK_TARGET_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Snapshots {
     pub(crate) snapshots: Vec<InternSnap>,
-    /// The canonical leaf set of split ID `i`. Empty when the caller asked not
-    /// to build it — see [`Retain`].
-    pub(crate) clades: CladeTable,
+    /// Per-split reference spans into per-tree pre-order leaf arrays. Empty
+    /// when the caller asked not to build it — see [`Retain`].
+    pub(crate) clade_refs: CladeRefTable,
     /// How many trees hold each split, indexed by split ID.
     pub(crate) split_counts: Vec<u32>,
     pub words_per_bitset: usize,
@@ -331,7 +331,7 @@ impl Snapshots {
     pub(crate) fn empty() -> Self {
         Self {
             snapshots: Vec::new(),
-            clades: CladeTable::new(),
+            clade_refs: CladeRefTable::new(),
             split_counts: Vec::new(),
             words_per_bitset: 0,
             leaf_names: Vec::new(),

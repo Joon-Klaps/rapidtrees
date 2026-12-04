@@ -77,8 +77,8 @@ fn test_depth3_tree_partitions() {
 #[test]
 fn test_materialised_side_excludes_leaf_zero() {
     let snaps = Snapshots::from_newicks(&["((A:1,B:1):1,(C:1,D:1):1);"], false).unwrap();
-    let internal: Vec<&[u32]> = (0..snaps.clades.len())
-        .map(|id| snaps.clades.get(id))
+    let internal: Vec<Vec<u32>> = (0..snaps.clade_refs.len())
+        .map(|id| snaps.clade_refs.leaves_of(id))
         .filter(|c| c.len() > 1)
         .collect();
     assert_eq!(internal.len(), 1);
@@ -86,7 +86,7 @@ fn test_materialised_side_excludes_leaf_zero() {
         !internal[0].contains(&0),
         "canonical side must exclude leaf 0"
     );
-    assert_eq!(internal[0], &[2, 3], "the {{C,D}} side");
+    assert_eq!(internal[0], [2, 3], "the {{C,D}} side");
 }
 
 /// The reader deduplicates the root bipartition of a rooted binary tree.
@@ -137,9 +137,12 @@ fn test_interning_is_reproducible() {
         Snapshots::from_newicks(&trees, false).unwrap(),
         Snapshots::from_newicks(&trees, false).unwrap(),
     );
-    assert_eq!(first.clades.len(), second.clades.len());
-    for id in 0..first.clades.len() {
-        assert_eq!(first.clades.get(id), second.clades.get(id));
+    assert_eq!(first.clade_refs.len(), second.clade_refs.len());
+    for id in 0..first.clade_refs.len() {
+        assert_eq!(
+            first.clade_refs.leaves_of(id),
+            second.clade_refs.leaves_of(id)
+        );
     }
     for (a, b) in first.snapshots.iter().zip(&second.snapshots) {
         assert_eq!(a.split_ids, b.split_ids);
@@ -152,7 +155,7 @@ fn test_interning_is_reproducible() {
 #[test]
 fn test_two_taxa_pendants_stay_distinct() {
     let snaps = Snapshots::from_newicks(&["(A:1,B:2);", "(A:3,B:4);"], false).unwrap();
-    assert_eq!(snaps.clades.len(), 2);
+    assert_eq!(snaps.clade_refs.len(), 2);
     let ids: Vec<u32> = snaps.snapshots[0].ids().collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
@@ -239,8 +242,8 @@ fn test_rooted_vs_unrooted_partitions() {
 fn asymmetric_tree_yields_distinct_canonical_splits() {
     let snaps = Snapshots::from_newicks(&["((A:1,(B:1,C:1):1):1,(D:1,E:1):1);"], false).unwrap();
 
-    let internal: Vec<Vec<u32>> = (0..snaps.clades.len())
-        .map(|id| snaps.clades.get(id).to_vec())
+    let internal: Vec<Vec<u32>> = (0..snaps.clade_refs.len())
+        .map(|id| snaps.clade_refs.leaves_of(id))
         .filter(|c| c.len() > 1)
         .collect();
 
@@ -274,8 +277,8 @@ fn asymmetric_tree_yields_distinct_canonical_splits() {
 fn both_sides_of_a_split_share_one_entry() {
     let snaps = Snapshots::from_newicks(&["((A:1,B:2):1,(C:1,D:1):2);"], false).unwrap();
 
-    let internal: Vec<&[u32]> = (0..snaps.clades.len())
-        .map(|id| snaps.clades.get(id))
+    let internal: Vec<Vec<u32>> = (0..snaps.clade_refs.len())
+        .map(|id| snaps.clade_refs.leaves_of(id))
         .filter(|c| c.len() > 1)
         .collect();
 
@@ -286,7 +289,7 @@ fn both_sides_of_a_split_share_one_entry() {
     );
     assert_eq!(
         internal[0],
-        &[2, 3],
+        [2, 3],
         "stored as {{C,D}} — the side without A"
     );
 }
@@ -444,13 +447,13 @@ fn test_build_presence_matrix_sorted() {
 
     // cols 4 and 5 are the internal bipartitions in ascending order
     assert_eq!(
-        snaps.clades.get(col_to_bip_id[4]),
-        &[1, 3],
+        snaps.clade_refs.leaves_of(col_to_bip_id[4]),
+        [1, 3],
         "col 4 should be {{B,D}}"
     );
     assert_eq!(
-        snaps.clades.get(col_to_bip_id[5]),
-        &[2, 3],
+        snaps.clade_refs.leaves_of(col_to_bip_id[5]),
+        [2, 3],
         "col 5 should be {{C,D}}"
     );
 
@@ -476,7 +479,7 @@ fn test_build_branch_length_matrix_size() {
     .unwrap();
 
     let (bytes, col_to_bip_id) = snaps.build_branch_length_matrix();
-    let n_bip = snaps.clades.len();
+    let n_bip = snaps.clade_refs.len();
     assert_eq!(n_bip, 6);
     assert_eq!(col_to_bip_id.len(), 6);
     // 2 trees × 6 bipartitions × 8 bytes per f64
@@ -531,7 +534,7 @@ fn test_build_branch_length_matrix_values() {
     let snaps = Snapshots::from_newicks(&trees, false).unwrap();
     let (bytes, col_to_bip_id) = snaps.build_branch_length_matrix();
     let n_bip = col_to_bip_id.len();
-    assert_eq!(n_bip, snaps.clades.len());
+    assert_eq!(n_bip, snaps.clade_refs.len());
 
     // Decode bytes to f64 matrix: shape (2, n_bip)
     let floats = decode(&bytes, f64::from_ne_bytes);
@@ -552,9 +555,9 @@ fn test_build_branch_length_matrix_values() {
 
     // Pendant columns must be non-zero in both rows (every tree has every leaf).
     let n_leaves = snaps.leaf_names.len();
-    let bip_arr: Vec<&[u32]> = col_to_bip_id
+    let bip_arr: Vec<Vec<u32>> = col_to_bip_id
         .iter()
-        .map(|&id| snaps.clades.get(id))
+        .map(|&id| snaps.clade_refs.leaves_of(id))
         .collect();
     let pendant_cols: Vec<usize> = bip_arr
         .iter()
@@ -643,7 +646,7 @@ fn test_build_branch_length_matrix_absent_split_is_zero() {
     // Find the column for the {C,D} bipartition (bits 2 and 3 set = 0b1100).
     let cd_col = col_to_bip_id
         .iter()
-        .position(|&id| snaps.clades.get(id) == [2, 3]);
+        .position(|&id| snaps.clade_refs.leaves_of(id) == [2, 3]);
     if let Some(col) = cd_col {
         assert!(floats[0 * n_bip + col] > 0.0, "T0 should have {{C,D}}");
         assert_eq!(floats[n_bip + col], 0.0, "T1 should lack {{C,D}}");
@@ -690,7 +693,7 @@ fn test_rf_path_without_lengths_matches() {
     let no_len = snaps_opts(&trees, false, false);
 
     // Identical interning: same bipartition count and per-tree split IDs.
-    assert_eq!(with_len.clades.len(), no_len.clades.len());
+    assert_eq!(with_len.clade_refs.len(), no_len.clade_refs.len());
     for (a, b) in with_len.snapshots.iter().zip(&no_len.snapshots) {
         assert_eq!(a.split_ids, b.split_ids, "split IDs must match");
     }
@@ -725,7 +728,7 @@ fn test_intern_split_ids_deduped() {
             "split IDs must be unique within a tree: {ids:?}",
         );
         for &id in &ids {
-            assert!((id as usize) < snaps.clades.len());
+            assert!((id as usize) < snaps.clade_refs.len());
         }
     }
 
@@ -956,11 +959,7 @@ fn part_facts(snap: &Snapshot, rooted: bool) -> Vec<Fact> {
     let mut facts: Vec<Fact> = snap
         .parts
         .iter()
-        .map(|part| {
-            let mut table = CladeTable::new();
-            snap.push_canonical(part, rooted, &mut table);
-            (part.key, table.get(0).to_vec(), part.length)
-        })
+        .map(|part| (part.key, snap.canonical_leaves(part, rooted), part.length))
         .collect();
     sort_facts(&mut facts);
     facts
@@ -1571,14 +1570,14 @@ fn split_ids_do_not_depend_on_the_thread_count() {
         assert_eq!(a.split_ids, b.split_ids);
         assert_eq!(a.lengths, b.lengths);
     }
-    for id in 0..one.clades.len() {
-        assert_eq!(one.clades.get(id), four.clades.get(id));
+    for id in 0..one.clade_refs.len() {
+        assert_eq!(one.clade_refs.leaves_of(id), four.clade_refs.leaves_of(id));
     }
 }
 
 /// Every part's split ID names that part's canonical leaf set: the pendant of
 /// leaf `k` is split `k`, and the internal parts follow the pendants in part
-/// order. Checks the shards' clade tables, their concatenation and the dense
+/// order. Checks the shards' clade references, their concatenation and the dense
 /// renumbering together.
 #[test]
 fn every_split_id_names_its_parts_clade() {
@@ -1587,7 +1586,7 @@ fn every_split_id_names_its_parts_clade() {
     for rooted in [false, true] {
         let snaps = Snapshots::from_newicks(&refs, rooted).unwrap();
         let n = snaps.leaf_names.len();
-        assert_eq!(snaps.clades.len(), snaps.n_distinct_splits());
+        assert_eq!(snaps.clade_refs.len(), snaps.n_distinct_splits());
         for (newick, interned) in refs.iter().zip(&snaps.snapshots) {
             let snap = snapshot_of(newick, rooted);
             let (pendants, internal): (Vec<&Part>, Vec<&Part>) =
@@ -1600,11 +1599,9 @@ fn every_split_id_names_its_parts_clade() {
                 .map(|part| snap.leaf_order[part.first as usize])
                 .chain(interned.split_ids.iter().copied());
             for (part, id) in pendants.iter().chain(&internal).zip(ids) {
-                let mut clade = CladeTable::new();
-                snap.push_canonical(part, rooted, &mut clade);
                 assert_eq!(
-                    snaps.clades.get(id as usize),
-                    clade.get(0),
+                    snaps.clade_refs.leaves_of(id as usize),
+                    snap.canonical_leaves(part, rooted),
                     "rooted={rooted}"
                 );
             }
@@ -1639,7 +1636,7 @@ fn pendants_are_the_first_split_ids_in_leaf_order() {
     }
     assert_eq!(snaps.split_counts[..4], [2, 2, 2, 2]);
     for leaf in 0..4 {
-        assert_eq!(snaps.clades.get(leaf), &[leaf as u32]);
+        assert_eq!(snaps.clade_refs.leaves_of(leaf), [leaf as u32]);
     }
 }
 
@@ -1712,4 +1709,116 @@ fn test_snapshots_from_newick_iter_uses_translate() {
     let snaps = Snapshots::from_newick_iter(entries, false).unwrap();
     assert_eq!(snaps.len(), 2);
     assert_eq!(snaps.leaf_names, vec!["A", "B", "C", "D"]);
+}
+
+/// `build_csr_interned` + `build_clade_ref_bytes` reproduce the exact per-tree
+/// canonical clade sets and branch lengths of the bit-packed v1 export without
+/// calling `column_order` or materialising bitsets.
+#[test]
+fn csr_interned_and_clade_ref_bytes_match_packed_export() {
+    let trees = [
+        "((A:1,B:2):5,(C:3,D:4):6);",
+        "((A:7,C:8):9,(B:10,D:11):12);",
+        "(A:1,B:2,C:3,D:4);",
+        "((A:1,(B:2,C:3):4):5,D:6);",
+    ];
+    for rooted in [false, true] {
+        let snaps = snaps_opts(&trees, rooted, true);
+        let (offsets_b, cols_b, lens_b) = snaps.build_csr_interned(true);
+        let (n_trees, n_leaves, orders_b, c_tree_b, c_start_b, c_size_b) =
+            snaps.build_clade_ref_bytes();
+
+        assert_eq!(n_trees, trees.len());
+        assert_eq!(n_leaves, 4);
+        let offsets = decode(&offsets_b, u64::from_ne_bytes);
+        let cols = decode(&cols_b, u32::from_ne_bytes);
+        let lens = decode(&lens_b, f64::from_ne_bytes);
+        let orders = decode(&orders_b, u32::from_ne_bytes);
+        let c_tree = decode(&c_tree_b, u32::from_ne_bytes);
+        let c_start = decode(&c_start_b, u32::from_ne_bytes);
+        let c_size = decode(&c_size_b, u32::from_ne_bytes);
+
+        let n_clades = snaps.n_distinct_splits();
+        assert_eq!(orders.len(), n_trees * n_leaves);
+        assert_eq!(c_tree.len(), n_clades - n_leaves);
+        assert_eq!(c_start.len(), n_clades - n_leaves);
+        assert_eq!(c_size.len(), n_clades - n_leaves);
+
+        let resolve = |col: u32| -> Vec<u32> {
+            let col = col as usize;
+            if col < n_leaves {
+                return vec![col as u32];
+            }
+            let idx = col - n_leaves;
+            let raw = c_tree[idx];
+            let t = (raw & 0x7FFF_FFFF) as usize;
+            let inv = (raw >> 31) != 0;
+            let lo = c_start[idx] as usize;
+            let hi = lo + c_size[idx] as usize;
+            let row = &orders[t * n_leaves..(t + 1) * n_leaves];
+            let mut out = if inv {
+                let mut v = Vec::with_capacity(n_leaves - (hi - lo));
+                v.extend_from_slice(&row[..lo]);
+                v.extend_from_slice(&row[hi..]);
+                v
+            } else {
+                row[lo..hi].to_vec()
+            };
+            out.sort_unstable();
+            out
+        };
+
+        // Compare per-tree (clade_leaves -> length) maps against legacy v1 CSR.
+        let (v1_off_b, v1_col_b, v1_len_b, v1_map) = snaps.build_sparse_branch_length_matrix();
+        let v1_off = decode(&v1_off_b, u64::from_ne_bytes);
+        let v1_col = decode(&v1_col_b, u32::from_ne_bytes);
+        let v1_len = decode(&v1_len_b, f64::from_ne_bytes);
+
+        for t in 0..n_trees {
+            let row_cols = &cols[offsets[t] as usize..offsets[t + 1] as usize];
+            let row_lens = &lens[offsets[t] as usize..offsets[t + 1] as usize];
+            // Strictly ascending, tips 0..n_leaves first.
+            assert!(row_cols.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(&row_cols[..n_leaves], &[0, 1, 2, 3]);
+
+            let mut got: Vec<(Vec<u32>, u64)> = row_cols
+                .iter()
+                .zip(row_lens)
+                .map(|(&c, &l)| (resolve(c), l.to_bits()))
+                .collect();
+            got.sort_unstable();
+
+            let mut want: Vec<(Vec<u32>, u64)> = v1_col[v1_off[t] as usize..v1_off[t + 1] as usize]
+                .iter()
+                .zip(&v1_len[v1_off[t] as usize..v1_off[t + 1] as usize])
+                .map(|(&c, &l)| (snaps.clade_refs.leaves_of(v1_map[c as usize]), l.to_bits()))
+                .collect();
+            want.sort_unstable();
+
+            assert_eq!(got, want, "tree {t}, rooted={rooted}");
+        }
+    }
+}
+
+/// Without retained bipartitions, `build_csr_interned` and `build_clade_ref_bytes`
+/// stay empty rather than panicking.
+#[test]
+fn csr_interned_without_bipartitions_is_empty() {
+    let empty = HashMap::new();
+    let trees = [
+        "((A:1,B:2):5,(C:3,D:4):6);",
+        "((A:7,C:8):9,(B:10,D:11):12);",
+    ];
+    let snaps = Snapshots::from_newick_iter_opts(
+        trees.iter().map(|&n| (n, &empty)),
+        false,
+        Retain::for_distances(false),
+    )
+    .unwrap();
+    let (offsets, cols, lens) = snaps.build_csr_interned(false);
+    assert_eq!(decode(&offsets, u64::from_ne_bytes), [0, 0, 0]);
+    assert!(cols.is_empty() && lens.is_empty());
+    let (n_trees, n_leaves, orders, c_tree, c_start, c_size) = snaps.build_clade_ref_bytes();
+    assert_eq!((n_trees, n_leaves), (0, 0));
+    assert!(orders.is_empty() && c_tree.is_empty() && c_start.is_empty() && c_size.is_empty());
 }

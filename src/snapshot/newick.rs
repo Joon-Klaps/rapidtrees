@@ -56,7 +56,7 @@ pub(super) fn snapshot(
         num_leaves,
         total: run.total,
     };
-    let (leaf_order, parts) = walk(newick, index, shape, |raw| {
+    let (leaf_order, leaf0_pos, parts) = walk(newick, index, shape, |raw| {
         let name = rename(raw, translate).ok_or_else(|| unnamed(index))?;
         let &bit = run.leaf_index.get(name).ok_or_else(mismatch)?;
         if std::mem::replace(&mut seen[bit], true) {
@@ -74,6 +74,7 @@ pub(super) fn snapshot(
     Ok(Snapshot {
         parts,
         leaf_order,
+        leaf0_pos,
         words: num_leaves.div_ceil(64),
     })
 }
@@ -158,11 +159,12 @@ fn walk(
     index: usize,
     shape: Shape,
     mut leaf: impl FnMut(&str) -> Result<(u32, Fingerprint), String>,
-) -> Result<(Vec<u32>, Vec<Part>), String> {
+) -> Result<(Vec<u32>, u32, Vec<Part>), String> {
     let syntax = |what: &str| format!("Failed to parse newick at index {index}: {what}");
     let bytes = newick.as_bytes();
 
     let mut leaf_order: Vec<u32> = Vec::with_capacity(shape.num_leaves);
+    let mut leaf0_pos: u32 = 0;
     let mut parts: Vec<Part> = Vec::with_capacity(2 * shape.num_leaves);
     let mut open: Vec<Open> = Vec::new();
     let mut closed: Option<Closed> = None;
@@ -254,6 +256,9 @@ fn walk(
                         size: 1,
                         length: 0.0,
                     });
+                    if bit == 0 {
+                        leaf0_pos = leaf_order.len() as u32;
+                    }
                     leaf_order.push(bit);
                 }
             }
@@ -291,7 +296,7 @@ fn walk(
         parts[kept].length += parts[merged].length;
         parts.remove(merged);
     }
-    Ok((leaf_order, parts))
+    Ok((leaf_order, leaf0_pos, parts))
 }
 
 /// Append `node`'s part and return its index, or `None` for an unrooted node

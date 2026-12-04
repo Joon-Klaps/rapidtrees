@@ -1,103 +1,139 @@
-//! Which taxa each split names: one canonical leaf set per **distinct split**
-//! in a run — not per node, not per tree.
+//! Which taxa each split names, stored by reference into per-tree pre-order
+//! leaf arrays rather than copying each clade's leaf list.
 //!
-//! A split's fingerprint is a one-way summary, so `{C,D}` cannot be read back
-//! out of a `u128`. This table is the readable answer, and it exists solely to
-//! be exported: [`super::export`] packs it into bytes for Python and sorts
-//! export columns by [`cmp_packed`]. Distances never touch it.
-//!
-//! The canonical side is the one without leaf 0, and indices within a clade
-//! ascend — both invariants that [`cmp_packed`] and the byte packing rely on.
+//! Each unique internal split keeps three `u32` values — `(tree, start, size)`
+//! plus a 1-bit complement flag in bit 31 of `clade_tree` — pointing to one
+//! contiguous slice `leaf_orders[tree][start..start + size]` in the first tree
+//! that produced it. Tips `0..n_leaves` need no reference entries at all:
+//! split `k` is always `{k}`.
 
 use std::cmp::Ordering;
 
-/// Every distinct split's canonical leaf set, concatenated.
-///
-/// One flat `Vec<u32>` rather than a `Vec<Vec<u32>>`: a per-split `Vec` header
-/// is 24 bytes, which at these clade sizes would cost more than the leaf
-/// indices it points at.
-#[derive(Debug)]
-pub(crate) struct CladeTable {
-    /// Ascending leaf indices, every clade back to back.
-    leaves: Vec<u32>,
-    /// Clade `i` is `leaves[starts[i]..starts[i + 1]]`, so this always carries
-    /// one entry more than there are clades.
-    starts: Vec<u32>,
+/// High bit of a `clade_tree` entry: set when the canonical side of an unrooted
+/// split is the complement of `leaf_orders[tree][start..start + size]`.
+pub(crate) const INVERTED_BIT: u32 = 1 << 31;
+const TREE_MASK: u32 = !INVERTED_BIT;
+/// Maximum number of trees addressable when bit 31 carries the complement flag.
+pub(crate) const MAX_REF_TREES: usize = INVERTED_BIT as usize;
+
+/// Compact clade reference table: one `(tree, start, size)` span per unique
+/// internal split, backed by flat row-major `(n_trees, n_leaves)` pre-order
+/// leaf arrays.
+#[derive(Debug, Default)]
+pub(crate) struct CladeRefTable {
+    n_trees: usize,
+    n_leaves: usize,
+    /// Flat row-major `(n_trees, n_leaves)` pre-order leaf indices.
+    pub(crate) leaf_orders: Vec<u32>,
+    /// One entry per internal split (IDs `n_leaves..n_leaves + n_internal`).
+    /// Bit 31 is set when the canonical side is the complement of the span.
+    pub(crate) clade_tree: Vec<u32>,
+    pub(crate) clade_start: Vec<u32>,
+    pub(crate) clade_size: Vec<u32>,
 }
 
-/// Not derived: `starts` must always hold the leading `0`, and a derived
-/// `Default` would leave it empty — making `len()` underflow on an otherwise
-/// perfectly ordinary empty table.
-impl Default for CladeTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CladeTable {
+impl CladeRefTable {
     pub(crate) fn new() -> Self {
-        Self::with_capacity(0, 0)
+        Self::default()
     }
 
-    /// An empty table with room for `clades` clades holding `leaves` leaf
-    /// indices between them, so that filling it to that size never reallocates.
-    pub(crate) fn with_capacity(clades: usize, leaves: usize) -> Self {
-        let mut starts = Vec::with_capacity(clades + 1);
-        starts.push(0);
+    pub(crate) fn from_parts(
+        n_trees: usize,
+        n_leaves: usize,
+        leaf_orders: Vec<u32>,
+        clade_tree: Vec<u32>,
+        clade_start: Vec<u32>,
+        clade_size: Vec<u32>,
+    ) -> Self {
+        debug_assert_eq!(leaf_orders.len(), n_trees * n_leaves);
+        debug_assert_eq!(clade_tree.len(), clade_start.len());
+        debug_assert_eq!(clade_tree.len(), clade_size.len());
         Self {
-            leaves: Vec::with_capacity(leaves),
-            starts,
+            n_trees,
+            n_leaves,
+            leaf_orders,
+            clade_tree,
+            clade_start,
+            clade_size,
         }
     }
 
-    /// One single-leaf clade per leaf `0..n`, in order: the pendant splits.
-    pub(crate) fn singletons(n: usize) -> Self {
-        Self {
-            leaves: (0..n as u32).collect(),
-            starts: (0..=n as u32).collect(),
-        }
+    #[inline]
+    pub(crate) fn n_trees(&self) -> usize {
+        self.n_trees
     }
 
-    /// Every clade of `parts`, in order, in a table allocated once at its final
-    /// size. Grown by doubling instead, it could end up twice that size, and
-    /// every part is still alive while it grows.
-    pub(crate) fn concat(parts: Vec<CladeTable>) -> Self {
-        let clades = parts.iter().map(Self::len).sum();
-        let leaves = parts.iter().map(|part| part.leaves.len()).sum();
-        let mut merged = Self::with_capacity(clades, leaves);
-        for part in parts {
-            merged.append(part);
-        }
-        merged
+    #[inline]
+    pub(crate) fn n_leaves(&self) -> usize {
+        self.n_leaves
     }
 
-    /// Number of distinct splits in the table.
+    /// Number of distinct splits represented (tips + internal splits), or `0`
+    /// when bipartitions were not retained or the collection is empty.
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.starts.len() - 1
+        if self.n_leaves == 0 {
+            0
+        } else {
+            self.n_leaves + self.clade_tree.len()
+        }
     }
 
-    /// Clade `i`'s leaf indices, ascending.
     #[inline]
-    pub(crate) fn get(&self, i: usize) -> &[u32] {
-        let (lo, hi) = (self.starts[i] as usize, self.starts[i + 1] as usize);
-        &self.leaves[lo..hi]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
-    /// Append every clade of `other`, in order.
-    fn append(&mut self, other: CladeTable) {
-        let base = self.leaves.len() as u32;
-        self.leaves.extend_from_slice(&other.leaves);
-        self.starts
-            .extend(other.starts[1..].iter().map(|&start| start + base));
+    /// Visit every canonical leaf index of split `id` (in arbitrary order)
+    /// without allocating.
+    #[inline]
+    pub(crate) fn for_each_leaf(&self, id: usize, mut f: impl FnMut(u32)) {
+        if id < self.n_leaves {
+            f(id as u32);
+            return;
+        }
+        let idx = id - self.n_leaves;
+        let raw = self.clade_tree[idx];
+        let tree = (raw & TREE_MASK) as usize;
+        let inverted = (raw & INVERTED_BIT) != 0;
+        let lo = self.clade_start[idx] as usize;
+        let hi = lo + self.clade_size[idx] as usize;
+        let row = &self.leaf_orders[tree * self.n_leaves..(tree + 1) * self.n_leaves];
+        if inverted {
+            for &leaf in row[..lo].iter().chain(&row[hi..]) {
+                f(leaf);
+            }
+        } else {
+            for &leaf in &row[lo..hi] {
+                f(leaf);
+            }
+        }
     }
 
-    /// Append one clade from the leaves it contains, in any order.
-    pub(crate) fn push(&mut self, leaves: impl IntoIterator<Item = u32>) {
-        let start = self.leaves.len();
-        self.leaves.extend(leaves);
-        self.leaves[start..].sort_unstable();
-        self.starts.push(self.leaves.len() as u32);
+    /// Materialise split `id`'s canonical leaf indices in ascending order.
+    ///
+    /// Used only by legacy bit-packed column sorting and tests.
+    pub(crate) fn leaves_of(&self, id: usize) -> Vec<u32> {
+        if id < self.n_leaves {
+            return vec![id as u32];
+        }
+        let idx = id - self.n_leaves;
+        let raw = self.clade_tree[idx];
+        let tree = (raw & TREE_MASK) as usize;
+        let inverted = (raw & INVERTED_BIT) != 0;
+        let lo = self.clade_start[idx] as usize;
+        let hi = lo + self.clade_size[idx] as usize;
+        let row = &self.leaf_orders[tree * self.n_leaves..(tree + 1) * self.n_leaves];
+        let mut leaves = if inverted {
+            let mut out = Vec::with_capacity(self.n_leaves - (hi - lo));
+            out.extend_from_slice(&row[..lo]);
+            out.extend_from_slice(&row[hi..]);
+            out
+        } else {
+            row[lo..hi].to_vec()
+        };
+        leaves.sort_unstable();
+        leaves
     }
 }
 
@@ -153,72 +189,29 @@ fn slice_in(s: &[u32], lo: u32, hi: u32) -> &[u32] {
 mod tests {
     use super::*;
 
-    fn table(clades: &[&[u32]]) -> CladeTable {
-        let mut t = CladeTable::new();
-        for c in clades {
-            t.push(c.iter().copied());
-        }
-        t
+    #[test]
+    fn clade_ref_table_resolves_direct_and_inverted_spans() {
+        // Tree 0 pre-order: [0, 1, 2, 3]. Internal clade 4 = [0..2] inverted -> {2, 3}.
+        // Internal clade 5 = [1..3] direct -> {1, 2}.
+        let table = CladeRefTable::from_parts(
+            1,
+            4,
+            vec![0, 1, 2, 3],
+            vec![INVERTED_BIT, 0],
+            vec![0, 1],
+            vec![2, 2],
+        );
+        assert_eq!(table.len(), 6);
+        assert_eq!(table.leaves_of(0), [0]);
+        assert_eq!(table.leaves_of(3), [3]);
+        assert_eq!(table.leaves_of(4), [2, 3]);
+        assert_eq!(table.leaves_of(5), [1, 2]);
     }
 
     #[test]
-    fn stores_and_returns_clades_sorted() {
-        let t = table(&[&[2, 0], &[5, 1, 3]]);
-        assert_eq!(t.len(), 2);
-        assert_eq!(t.get(0), &[0, 2]);
-        assert_eq!(t.get(1), &[1, 3, 5]);
-    }
-
-    #[test]
-    fn append_keeps_both_tables_clades_in_order() {
-        let mut first = table(&[&[2, 0], &[1]]);
-        first.append(table(&[&[4, 3], &[], &[5]]));
-        assert_eq!(first.len(), 5);
-        assert_eq!(first.get(0), &[0, 2]);
-        assert_eq!(first.get(2), &[3, 4]);
-        assert_eq!(first.get(3), &[] as &[u32]);
-        assert_eq!(first.get(4), &[5]);
-    }
-
-    #[test]
-    fn concat_allocates_exactly_its_parts() {
-        let parts = vec![table(&[&[2, 0], &[1]]), table(&[&[4, 3], &[], &[5]])];
-        let merged = CladeTable::concat(parts);
-        assert_eq!(merged.len(), 5);
-        assert_eq!(merged.get(2), &[3, 4]);
-        assert_eq!(merged.get(4), &[5]);
-        assert_eq!(merged.leaves.capacity(), 6);
-        assert_eq!(merged.starts.capacity(), 6);
-    }
-
-    /// Parts that hold no clades — every shard when bipartitions are off —
-    /// must not reserve anything.
-    #[test]
-    fn concat_of_empty_parts_reserves_nothing() {
-        let merged = CladeTable::concat(vec![CladeTable::new(), CladeTable::new()]);
-        assert_eq!(merged.len(), 0);
-        assert_eq!(merged.leaves.capacity(), 0);
-        assert_eq!(merged.starts.capacity(), 1);
-    }
-
-    #[test]
-    fn singletons_holds_one_clade_per_leaf() {
-        let t = CladeTable::singletons(3);
-        assert_eq!(t.len(), 3);
-        assert_eq!(t.get(0), &[0]);
-        assert_eq!(t.get(2), &[2]);
-    }
-
-    #[test]
-    fn empty_table_has_no_clades() {
-        assert_eq!(CladeTable::new().len(), 0);
-    }
-
-    /// `Default` is hand-written because the derived one would leave `starts`
-    /// empty, and `len()` subtracts one from it.
-    #[test]
-    fn default_is_an_empty_table_not_an_underflow() {
-        assert_eq!(CladeTable::default().len(), 0);
+    fn empty_clade_ref_table_has_zero_len() {
+        assert_eq!(CladeRefTable::new().len(), 0);
+        assert!(CladeRefTable::default().is_empty());
     }
 
     /// Within one word, the highest bit only one side holds decides — so `{2}`

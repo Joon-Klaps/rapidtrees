@@ -21,7 +21,7 @@
 use super::Retain;
 use super::Snapshots;
 use super::build::Snapshot;
-use super::clades::CladeTable;
+use super::clades::{CladeRefTable, INVERTED_BIT, MAX_REF_TREES};
 use super::fingerprint::Fingerprint;
 use crate::par::*;
 use hashbrown::HashTable;
@@ -63,6 +63,7 @@ const SHARDS: usize = 1 << SHARD_BITS;
 const LOCAL_IDS: u32 = 1 << (u32::BITS - SHARD_BITS);
 
 const TOO_MANY_SPLITS: &str = "Too many distinct splits for 32-bit split IDs.";
+const TOO_MANY_TREES: &str = "Too many trees for 31-bit clade reference indices.";
 
 /// The first dense ID of every shard: the `base` pendants take `0..base`, then
 /// each shard's local IDs follow in shard order.
@@ -114,7 +115,10 @@ struct Shard {
     sizes: Vec<u32>,
     /// How many trees hold each local ID.
     counts: Vec<u32>,
-    clades: CladeTable,
+    /// Per-split reference `(tree_idx | inv_bit, start, size)` into `leaf_orders`.
+    clade_tree: Vec<u32>,
+    clade_start: Vec<u32>,
+    clade_size: Vec<u32>,
 }
 
 impl Shard {
@@ -123,10 +127,16 @@ impl Shard {
     /// A split is matched on its 128-bit fingerprint *and* the cardinality of
     /// its smaller side, which is equal for both sides of a bipartition and
     /// rules out a slice of the collision space for one integer compare. Only
-    /// a split the shard has never seen records a leaf set, so that
-    /// `O(subtree)` walk runs once per unique split rather than once per
-    /// occurrence, and not at all when [`Retain::bipartitions`] is off.
-    fn intern(&mut self, snap: &Snapshot, k: usize, run: Run) -> Result<u32, String> {
+    /// a split the shard has never seen records its `(tree, start, size)`
+    /// reference into `leaf_orders`, in O(1), and not at all when
+    /// [`Retain::bipartitions`] is off.
+    fn intern(
+        &mut self,
+        snap: &Snapshot,
+        k: usize,
+        tree_idx: u32,
+        run: Run,
+    ) -> Result<u32, String> {
         let part = &snap.parts[k];
         let (key, size) = (part.key, part.size.min(run.num_leaves - part.size));
         let hash = hash_of(key);
@@ -135,7 +145,9 @@ impl Shard {
             fps,
             sizes,
             counts,
-            clades,
+            clade_tree,
+            clade_start,
+            clade_size,
         } = self;
         if let Some(&id) = table.find(hash, |&id| {
             fps[id as usize] == key && sizes[id as usize] == size
@@ -157,12 +169,24 @@ impl Shard {
             fps.reserve_exact(extra);
             sizes.reserve_exact(extra);
             counts.reserve_exact(extra);
+            if run.bipartitions {
+                clade_tree.reserve_exact(extra);
+                clade_start.reserve_exact(extra);
+                clade_size.reserve_exact(extra);
+            }
         }
         fps.push(key);
         sizes.push(size);
         counts.push(1);
         if run.bipartitions {
-            snap.push_canonical(part, run.rooted, clades);
+            let inv = if snap.is_inverted(part, run.rooted) {
+                INVERTED_BIT
+            } else {
+                0
+            };
+            clade_tree.push(tree_idx | inv);
+            clade_start.push(part.first);
+            clade_size.push(part.size);
         }
         table.insert_unique(hash, id, |&id| hash_of(fps[id as usize]));
         Ok(id)
@@ -224,6 +248,7 @@ impl Route {
 pub(super) struct Interner {
     shards: Vec<Shard>,
     snapshots: Vec<InternSnap>,
+    leaf_orders: Vec<u32>,
     words: usize,
     num_leaves: usize,
     rooted: bool,
@@ -244,6 +269,7 @@ impl Interner {
         Self {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             snapshots: Vec::with_capacity(n_trees),
+            leaf_orders: Vec::new(),
             words,
             num_leaves,
             rooted,
@@ -275,6 +301,11 @@ impl Interner {
     /// splits together outnumber a `u32`.
     pub(super) fn push_chunk(&mut self, raw: Vec<Snapshot>) -> Result<(), String> {
         let (retain, base, keep_pendants) = (self.retain, self.base(), self.keep_pendants);
+        let tree_base = self.snapshots.len();
+        if retain.bipartitions && tree_base + raw.len() > MAX_REF_TREES {
+            return Err(TOO_MANY_TREES.to_string());
+        }
+        let tree_base = tree_base as u32;
         let run = Run {
             num_leaves: self.num_leaves as u32,
             rooted: self.rooted,
@@ -291,11 +322,12 @@ impl Interner {
             .map(|(s, shard)| {
                 let mut ids = Vec::new();
                 let mut starts = Vec::with_capacity(raw.len() + 1);
-                for (snap, route) in raw.iter().zip(&routes) {
+                for (t, (snap, route)) in raw.iter().zip(&routes).enumerate() {
+                    let tree_idx = tree_base + t as u32;
                     starts.push(ids.len());
                     for &slot in route.shard(s) {
                         let k = route.internal[slot as usize] as usize;
-                        ids.push(shard.intern(snap, k, run)?);
+                        ids.push(shard.intern(snap, k, tree_idx, run)?);
                     }
                 }
                 starts.push(ids.len());
@@ -341,6 +373,12 @@ impl Interner {
             })
             .collect();
         self.snapshots.extend(interned);
+        if retain.bipartitions {
+            self.leaf_orders.reserve(raw.len() * self.num_leaves);
+            for snap in raw {
+                self.leaf_orders.extend_from_slice(&snap.leaf_order);
+            }
+        }
         Ok(())
     }
 
@@ -354,12 +392,8 @@ impl Interner {
         let base = self.base();
         let offsets = dense_offsets(base, self.shards.iter().map(|shard| shard.fps.len()))
             .ok_or_else(|| TOO_MANY_SPLITS.to_string())?;
-        let total = base
-            + self
-                .shards
-                .iter()
-                .map(|shard| shard.fps.len())
-                .sum::<usize>();
+        let n_internal: usize = self.shards.iter().map(|shard| shard.fps.len()).sum();
+        let total = base + n_internal;
 
         let mut snapshots = self.snapshots;
         snapshots.par_iter_mut().for_each(|snap| {
@@ -371,18 +405,46 @@ impl Interner {
         // Every tree holds every pendant once, and pendant `k` names leaf `k`.
         let mut counts = Vec::with_capacity(total);
         counts.resize(base, snapshots.len() as u32);
-        let mut clades = Vec::with_capacity(SHARDS + 1);
-        if self.retain.bipartitions {
-            clades.push(CladeTable::singletons(self.num_leaves));
-        }
+        let mut clade_tree = if self.retain.bipartitions {
+            Vec::with_capacity(n_internal)
+        } else {
+            Vec::new()
+        };
+        let mut clade_start = if self.retain.bipartitions {
+            Vec::with_capacity(n_internal)
+        } else {
+            Vec::new()
+        };
+        let mut clade_size = if self.retain.bipartitions {
+            Vec::with_capacity(n_internal)
+        } else {
+            Vec::new()
+        };
         for shard in self.shards {
             counts.extend_from_slice(&shard.counts);
-            clades.push(shard.clades);
+            if self.retain.bipartitions {
+                clade_tree.extend_from_slice(&shard.clade_tree);
+                clade_start.extend_from_slice(&shard.clade_start);
+                clade_size.extend_from_slice(&shard.clade_size);
+            }
         }
+
+        let clade_refs = if self.retain.bipartitions {
+            CladeRefTable::from_parts(
+                snapshots.len(),
+                self.num_leaves,
+                self.leaf_orders,
+                clade_tree,
+                clade_start,
+                clade_size,
+            )
+        } else {
+            CladeRefTable::new()
+        };
 
         Ok(Snapshots {
             snapshots,
-            clades: CladeTable::concat(clades),
+            clade_refs,
             split_counts: counts,
             words_per_bitset: self.words,
             leaf_names,

@@ -433,8 +433,8 @@ mod tests {
         assert_eq!(weighted.pairwise_wrf(None), all.pairwise_wrf(None));
         assert_eq!(weighted.pairwise_kf(None), all.pairwise_kf(None));
 
-        assert_ne!(all.clades.len(), 0);
-        assert_eq!((rf.clades.len(), weighted.clades.len()), (0, 0));
+        assert_ne!(all.clade_refs.len(), 0);
+        assert_eq!((rf.clade_refs.len(), weighted.clade_refs.len()), (0, 0));
         for (r, w) in rf.snapshots.iter().zip(&weighted.snapshots) {
             assert!(r.lengths.is_empty(), "RF path must not store lengths");
             assert_eq!(w.lengths.len(), w.n_splits());
