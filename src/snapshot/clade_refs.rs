@@ -70,10 +70,7 @@ mod tests {
     }
 
     fn decode<const N: usize, T>(bytes: &[u8], from: fn([u8; N]) -> T) -> Vec<T> {
-        let chunks = bytes.chunks_exact(N);
-        chunks
-            .map(|chunk| from(chunk.try_into().expect("exact chunk")))
-            .collect()
+        bytes.as_chunks::<N>().0.iter().copied().map(from).collect()
     }
 
     /// The leaf-set table copies each split's leaves out of its tree; a
