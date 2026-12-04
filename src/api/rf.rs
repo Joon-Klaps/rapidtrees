@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::input::{IterInput, collect_snapshots_from_iter, validate_iter_args};
 use super::progress::{ProgressCounter, with_counter};
-use super::{PyRfSnapshotResult, csr_dict, n_pairs};
+use super::{PyRfSnapshotResult, export_snapshot, n_pairs, parse_clade_format};
 use crate::snapshot::Retain;
 
 /// Compute pairwise Robinson-Foulds distances from a lazy Python iterator of newick strings.
@@ -141,15 +141,21 @@ pub(super) fn pairwise_rf_from_newick_iter(
 ///         polled from another Python thread. See
 ///         ``pairwise_rf_from_newick_iter`` for details.
 ///     lengths: If True the sparse presence dict also holds each entry's branch length (default: False).
+///     clade_format: Clade catalog representation — ``"packed"`` (default, format_version=1,
+///         dense bit-packed bytes) or ``"clade_refs"`` (format_version=2, compact dict of
+///         ``leaf_orders`` + per-internal-clade ``clade_tree``/``clade_start``/``clade_size``
+///         references in interned split-ID order, where tips are columns ``0..n_leaves``).
 ///
 /// Returns:
 ///     6-tuple (tree_names, rf_matrix_bytes, leaf_names, n_bipartitions, sparse_presence,
-///     bipartition_clade_bytes).
+///     clades). ``clades`` is ``bytes`` when ``clade_format="packed"`` and a ``dict`` when
+///     ``clade_format="clade_refs"``.
 ///
 /// Raises:
-///     ValueError: If fewer than 2 trees, leaf sets differ, or argument lengths mismatch.
+///     ValueError: If fewer than 2 trees, leaf sets differ, argument lengths mismatch,
+///         or ``clade_format`` is unknown.
 #[pyfunction]
-#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None, lengths=false))]
+#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None, lengths=false, clade_format="packed"))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pairwise_rf_with_snapshots_from_newick_iter(
     py: Python<'_>,
@@ -160,7 +166,9 @@ pub(super) fn pairwise_rf_with_snapshots_from_newick_iter(
     rooted: bool,
     progress: Option<Py<ProgressCounter>>,
     lengths: bool,
+    clade_format: &str,
 ) -> PyResult<PyRfSnapshotResult> {
+    let format = parse_clade_format(clade_format)?;
     validate_iter_args(&names, &map_indices, &translate_maps)?;
     let input = IterInput {
         newick_iter,
@@ -180,8 +188,7 @@ pub(super) fn pairwise_rf_with_snapshots_from_newick_iter(
         snaps.pairwise_rf(Some(counter))
     })?;
     let rf_bytes: Vec<u8> = rf_matrix.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    let (sparse, col_to_bip_id) = csr_dict(py, &snaps, lengths)?;
-    let clade_bytes = snaps.build_bipartition_bytes(&col_to_bip_id);
+    let (sparse, clades) = export_snapshot(py, &snaps, lengths, format)?;
     let n_clades = snaps.n_distinct_splits();
 
     Ok((
@@ -190,6 +197,6 @@ pub(super) fn pairwise_rf_with_snapshots_from_newick_iter(
         snaps.leaf_names,
         n_clades,
         sparse,
-        PyBytes::new(py, &clade_bytes).into(),
+        clades,
     ))
 }
