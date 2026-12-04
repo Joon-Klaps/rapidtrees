@@ -22,11 +22,11 @@ once.
 | Function | Returns |
 | --- | --- |
 | `pairwise_rf_from_newick_iter` | `(names, bytes)` — RF matrix as flat `uint32` bytes, row-major |
-| `pairwise_rf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes)` — RF matrix + bipartition presence matrix as sparse rows + bipartition clade bitmasks |
+| `pairwise_rf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes \| dict)` — RF matrix + bipartition presence matrix as sparse rows + clade bitmasks (`"packed"`) or clade reference table (`"clade_refs"`) |
 | `pairwise_wrf_from_newick_iter` | `(names, list[float])` — Weighted RF, flat row-major |
-| `pairwise_wrf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes)` — wRF matrix + branch-length matrix as sparse rows + bipartition clade bitmasks |
+| `pairwise_wrf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes \| dict)` — wRF matrix + branch-length matrix as sparse rows + clade bitmasks or clade reference table |
 | `pairwise_kf_from_newick_iter` | `(names, list[float])` — Kuhner-Felsenstein, flat row-major |
-| `pairwise_kf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes)` — KF matrix + branch-length matrix as sparse rows + bipartition clade bitmasks |
+| `pairwise_kf_with_snapshots_from_newick_iter` | `(names, bytes, leaf_names, n_bip, dict, bytes \| dict)` — KF matrix + branch-length matrix as sparse rows + clade bitmasks or clade reference table |
 
 All six share the same call signature:
 
@@ -270,7 +270,7 @@ The presence matrix is all the major convergence diagnostics need, and it comes 
 
 | Key | Type | Description |
 | --- | --- | --- |
-| `format_version` | `int` | `1` |
+| `format_version` | `int` | `1` for `clade_format="packed"`, `2` for `clade_format="clade_refs"` |
 | `encoding` | `str` | `"csr"` |
 | `n_entries` | `int` | Number of (tree, edge) entries across all trees |
 | `row_offsets` | `bytes` | Native-endian `uint64`, shape `(n_trees + 1,)` |
@@ -317,7 +317,45 @@ set in those rows. Pendant edges are stored verbatim (no flip), so the pendant
 of the first leaf has bit 0 set. The complement of an internal bipartition can
 be derived as `1 - bip_bool[j]`, which is already masked to `n_leaves` bits.
 
-#### Bipartition clade bytes format
+#### Clade reference table (`clade_format="clade_refs"`)
+
+For large taxon counts ($10^4\text{--}10^6$ taxa), pass `clade_format="clade_refs"` to any `*_with_snapshots_from_newick_iter` function. This sets `sparse["format_version"] = 2`, keeps columns in deterministic interned split-ID order (tips at `0..n_leaves`, internal splits at `n_leaves..n_bip`), and returns a compact reference `dict` instead of dense `n_bip × ceil(n_leaves / 8)` bitmasks:
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `encoding` | `str` | `"clade_refs"` |
+| `n_trees` | `int` | Number of trees (`T`) |
+| `n_leaves` | `int` | Number of taxa (`L`) |
+| `leaf_orders` | `bytes` | Native-endian `uint32`, shape `(T, L)` — per-tree pre-order leaf indices |
+| `clade_tree` | `bytes` | Native-endian `uint32`, shape `(n_bip - L,)` — reference tree index (`raw & 0x7FFF_FFFF`); bit 31 set when the canonical unrooted side is the complement of the span |
+| `clade_start` | `bytes` | Native-endian `uint32`, shape `(n_bip - L,)` — start offset in `leaf_orders[tree]` |
+| `clade_size` | `bytes` | Native-endian `uint32`, shape `(n_bip - L,)` — span length in `leaf_orders[tree]` (canonical size is `L - clade_size` when bit 31 of `clade_tree` is set) |
+
+```python
+names_out, rf_bytes, leaf_names, n_bip, sparse, clade_refs = (
+    rtd.pairwise_rf_with_snapshots_from_newick_iter(
+        list(names), iter(newicks), [tmap], [0] * len(names),
+        clade_format="clade_refs",
+    )
+)
+L = clade_refs["n_leaves"]
+orders = np.frombuffer(clade_refs["leaf_orders"], dtype=np.uint32).reshape(clade_refs["n_trees"], L)
+c_tree = np.frombuffer(clade_refs["clade_tree"], dtype=np.uint32)
+c_start = np.frombuffer(clade_refs["clade_start"], dtype=np.uint32)
+c_size = np.frombuffer(clade_refs["clade_size"], dtype=np.uint32)
+
+def clade_leaves(col: int) -> np.ndarray:
+    if col < L:
+        return np.array([col], dtype=np.uint32)
+    i = col - L
+    t = int(c_tree[i] & 0x7FFF_FFFF)
+    lo, hi = int(c_start[i]), int(c_start[i] + c_size[i])
+    if c_tree[i] >> 31:
+        return np.concatenate([orders[t, :lo], orders[t, hi:]])
+    return orders[t, lo:hi]
+```
+
+#### Bipartition clade bytes format (`clade_format="packed"`, default)
 
 `bipartition_clade_bytes` is a flat `bytes` buffer of shape
 `(n_bip, ceil(n_leaves / 8))`. Each row encodes the canonical leaf membership
