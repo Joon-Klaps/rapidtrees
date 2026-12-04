@@ -18,4 +18,4 @@ pub mod api;
 
 #[cfg(feature = "cli")]
 pub use io::write_matrix_tsv;
-pub use snapshot::{Retain, Snapshots};
+pub use snapshot::{CladeRefBytes, Retain, Snapshots};

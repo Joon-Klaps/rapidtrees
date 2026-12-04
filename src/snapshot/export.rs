@@ -8,6 +8,34 @@
 use super::clades::cmp_packed;
 use super::{InternSnap, Snapshots};
 use crate::par::*;
+
+/// The clade reference table as flat native-endian `u32` byte buffers: what
+/// [`Snapshots::build_clade_ref_bytes`] returns.
+///
+/// Column `c` of [`Snapshots::build_csr_interned`] names tip `c` when
+/// `c < n_leaves`. Otherwise entry `c - n_leaves` of the three `clade_*`
+/// buffers names an internal split, as the span
+/// `leaf_orders[tree][clade_start..clade_start + clade_size]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CladeRefBytes {
+    /// Number of trees: the rows of `leaf_orders`.
+    pub n_trees: usize,
+    /// Number of taxa: the row width of `leaf_orders`, and the number of tip
+    /// columns.
+    pub n_leaves: usize,
+    /// `u32[n_trees, n_leaves]`, row-major: each tree's leaf indices in the
+    /// order they were read.
+    pub leaf_orders: Vec<u8>,
+    /// `u32` per internal split: the tree whose leaf order the span lies in,
+    /// in the low 31 bits. Bit 31 is set when the canonical unrooted side is
+    /// the complement of the span.
+    pub clade_tree: Vec<u8>,
+    /// `u32` per internal split: where the span starts in that tree's row.
+    pub clade_start: Vec<u8>,
+    /// `u32` per internal split: how many leaves the span holds.
+    pub clade_size: Vec<u8>,
+}
+
 impl Snapshots {
     /// The one column order every builder here shares, in both directions.
     ///
@@ -87,6 +115,35 @@ impl Snapshots {
             self.csr(with_lengths, Some(&id_to_col))
         };
         (row_offsets, column_indices, lengths, col_to_bip_id)
+    }
+
+    /// The CSR with the split IDs themselves as columns, for a collection
+    /// built with [`Snapshots::from_newick_iter_clade_refs`]: tips at
+    /// `0..n_leaves`, then the internal splits in the order `clade_refs` lists
+    /// them. No columns are sorted. Empty without the references.
+    pub fn build_csr_interned(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        if self.clade_refs.n_leaves == 0 {
+            return self.no_columns();
+        }
+        self.csr(with_lengths, None)
+    }
+
+    /// The clade reference table as bytes, in the column order of
+    /// [`Snapshots::build_csr_interned`]; see [`CladeRefBytes`]. Empty for a
+    /// collection built without the references.
+    pub fn build_clade_ref_bytes(&self) -> CladeRefBytes {
+        let refs = &self.clade_refs;
+        let field = |i: usize| ne_bytes(refs.spans.iter().map(move |span| span[i]));
+        CladeRefBytes {
+            n_trees: (refs.leaf_orders.len())
+                .checked_div(refs.n_leaves)
+                .unwrap_or(0),
+            n_leaves: refs.n_leaves,
+            leaf_orders: ne_bytes(refs.leaf_orders.iter().copied()),
+            clade_tree: field(0),
+            clade_start: field(1),
+            clade_size: field(2),
+        }
     }
 
     /// The CSR of a collection that names no splits: every row empty.
@@ -213,6 +270,13 @@ impl Snapshots {
         }
         out
     }
+}
+
+/// `u32`s as native-endian bytes.
+fn ne_bytes(values: impl ExactSizeIterator<Item = u32>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * size_of::<u32>());
+    bytes.extend(values.flat_map(u32::to_ne_bytes));
+    bytes
 }
 
 /// One tree's splits as `(column, position)` pairs in ascending column order, where `position` indexes [`InternSnap::ids`] and so also `lengths`. Without `id_to_col` a split's column is its ID.

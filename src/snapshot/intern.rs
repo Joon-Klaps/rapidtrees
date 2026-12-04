@@ -21,6 +21,7 @@
 use super::Retain;
 use super::Snapshots;
 use super::build::Snapshot;
+use super::clade_refs::{CladeRefs, INVERTED_BIT};
 use super::clades::CladeTable;
 use super::fingerprint::Fingerprint;
 use crate::par::*;
@@ -63,6 +64,7 @@ const SHARDS: usize = 1 << SHARD_BITS;
 const LOCAL_IDS: u32 = 1 << (u32::BITS - SHARD_BITS);
 
 const TOO_MANY_SPLITS: &str = "Too many distinct splits for 32-bit split IDs.";
+const TOO_MANY_TREES: &str = "Too many trees for 31-bit clade reference indices.";
 
 /// The first dense ID of every shard: the `base` pendants take `0..base`, then
 /// each shard's local IDs follow in shard order.
@@ -101,6 +103,16 @@ struct Run {
     rooted: bool,
     /// Whether new splits record their leaf set, see [`Retain::bipartitions`].
     bipartitions: bool,
+    /// Whether new splits record a reference to it instead, see [`CladeRefs`].
+    refs: bool,
+}
+
+/// Where a tree is in the run and where leaf 0 is in its `leaf_order`: what a
+/// new split's reference is made of. Zeroed when no references are kept.
+#[derive(Clone, Copy, Default)]
+struct TreeAt {
+    index: u32,
+    leaf0: u32,
 }
 
 /// One shard of the split table.
@@ -115,6 +127,8 @@ struct Shard {
     /// How many trees hold each local ID.
     counts: Vec<u32>,
     clades: CladeTable,
+    /// `[tree, start, size]` per local ID, see [`CladeRefs::spans`].
+    refs: Vec<[u32; 3]>,
 }
 
 impl Shard {
@@ -126,7 +140,7 @@ impl Shard {
     /// a split the shard has never seen records a leaf set, so that
     /// `O(subtree)` walk runs once per unique split rather than once per
     /// occurrence, and not at all when [`Retain::bipartitions`] is off.
-    fn intern(&mut self, snap: &Snapshot, k: usize, run: Run) -> Result<u32, String> {
+    fn intern(&mut self, snap: &Snapshot, k: usize, at: TreeAt, run: Run) -> Result<u32, String> {
         let part = &snap.parts[k];
         let (key, size) = (part.key, part.size.min(run.num_leaves - part.size));
         let hash = hash_of(key);
@@ -136,6 +150,7 @@ impl Shard {
             sizes,
             counts,
             clades,
+            refs,
         } = self;
         if let Some(&id) = table.find(hash, |&id| {
             fps[id as usize] == key && sizes[id as usize] == size
@@ -163,6 +178,18 @@ impl Shard {
         counts.push(1);
         if run.bipartitions {
             snap.push_canonical(part, run.rooted, clades);
+        }
+        if run.refs {
+            // The canonical side is the one without leaf 0, so a run that
+            // holds it stands for everything else. Only internal parts reach
+            // a shard, and a rooted clade is the subtree as read.
+            let holds_leaf0 = (part.first..part.first + part.size).contains(&at.leaf0);
+            let inverted = if !run.rooted && holds_leaf0 {
+                INVERTED_BIT
+            } else {
+                0
+            };
+            refs.push([at.index | inverted, part.first, part.size]);
         }
         table.insert_unique(hash, id, |&id| hash_of(fps[id as usize]));
         Ok(id)
@@ -224,6 +251,9 @@ impl Route {
 pub(super) struct Interner {
     shards: Vec<Shard>,
     snapshots: Vec<InternSnap>,
+    /// Every tree's `leaf_order` so far, when references are kept.
+    leaf_orders: Vec<u32>,
+    refs: bool,
     words: usize,
     num_leaves: usize,
     rooted: bool,
@@ -240,15 +270,18 @@ impl Interner {
         num_leaves: usize,
         rooted: bool,
         retain: Retain,
+        refs: bool,
     ) -> Self {
         Self {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             snapshots: Vec::with_capacity(n_trees),
+            leaf_orders: Vec::new(),
+            refs,
             words,
             num_leaves,
             rooted,
             retain,
-            keep_pendants: retain.lengths || retain.bipartitions,
+            keep_pendants: retain.lengths || retain.bipartitions || refs,
         }
     }
 
@@ -279,7 +312,30 @@ impl Interner {
             num_leaves: self.num_leaves as u32,
             rooted: self.rooted,
             bipartitions: retain.bipartitions,
+            refs: self.refs,
         };
+        // A reference names its tree in 31 bits, and needs to know where leaf
+        // 0 is in that tree to tell which side of the split its run is.
+        let first_tree = self.snapshots.len();
+        if self.refs && first_tree + raw.len() > INVERTED_BIT as usize {
+            return Err(TOO_MANY_TREES.to_string());
+        }
+        let refs = self.refs;
+        let at: Vec<TreeAt> = raw
+            .par_iter()
+            .enumerate()
+            .map(|(t, snap)| match refs {
+                true => TreeAt {
+                    index: (first_tree + t) as u32,
+                    leaf0: snap
+                        .leaf_order
+                        .iter()
+                        .position(|&leaf| leaf == 0)
+                        .unwrap_or(0) as u32,
+                },
+                false => TreeAt::default(),
+            })
+            .collect();
         let routes: Vec<Route> = raw.par_iter().map(Route::of).collect();
 
         // Per shard, its local IDs for the chunk in route order, and where
@@ -291,11 +347,11 @@ impl Interner {
             .map(|(s, shard)| {
                 let mut ids = Vec::new();
                 let mut starts = Vec::with_capacity(raw.len() + 1);
-                for (snap, route) in raw.iter().zip(&routes) {
+                for ((snap, route), &at) in raw.iter().zip(&routes).zip(&at) {
                     starts.push(ids.len());
                     for &slot in route.shard(s) {
                         let k = route.internal[slot as usize] as usize;
-                        ids.push(shard.intern(snap, k, run)?);
+                        ids.push(shard.intern(snap, k, at, run)?);
                     }
                 }
                 starts.push(ids.len());
@@ -341,6 +397,12 @@ impl Interner {
             })
             .collect();
         self.snapshots.extend(interned);
+        if self.refs {
+            self.leaf_orders.reserve(raw.len() * self.num_leaves);
+            for snap in &raw {
+                self.leaf_orders.extend_from_slice(&snap.leaf_order);
+            }
+        }
         Ok(())
     }
 
@@ -375,14 +437,21 @@ impl Interner {
         if self.retain.bipartitions {
             clades.push(CladeTable::singletons(self.num_leaves));
         }
+        let mut spans = Vec::with_capacity(if self.refs { total - base } else { 0 });
         for shard in self.shards {
             counts.extend_from_slice(&shard.counts);
             clades.push(shard.clades);
+            spans.extend_from_slice(&shard.refs);
         }
 
         Ok(Snapshots {
             snapshots,
             clades: CladeTable::concat(clades),
+            clade_refs: CladeRefs {
+                n_leaves: if self.refs { self.num_leaves } else { 0 },
+                leaf_orders: self.leaf_orders,
+                spans,
+            },
             split_counts: counts,
             words_per_bitset: self.words,
             leaf_names,
