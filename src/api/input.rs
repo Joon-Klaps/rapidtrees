@@ -28,10 +28,12 @@ pub(super) struct IterInput<'py, 'a> {
 /// string, or that the iterator fails to produce, raises its own error.
 ///
 /// `retain` says what to build beyond the split IDs — see [`Retain`]. Each entry
-/// point asks only for what it actually returns.
+/// point asks only for what it actually returns. `clade_refs` names the splits
+/// by reference as well, for the entry points that export them that way.
 pub(super) fn collect_snapshots_from_iter(
     input: IterInput<'_, '_>,
     retain: Retain,
+    clade_refs: bool,
 ) -> PyResult<Snapshots> {
     let translate_maps = input.translate_maps;
     let mut failed = None;
@@ -47,7 +49,11 @@ pub(super) fn collect_snapshots_from_iter(
                 }
             },
         );
-    let built = Snapshots::from_newick_iter_opts(entries, input.rooted, retain);
+    let built = if clade_refs {
+        Snapshots::from_newick_iter_clade_refs(entries, input.rooted, retain)
+    } else {
+        Snapshots::from_newick_iter_opts(entries, input.rooted, retain)
+    };
     if let Some(e) = failed {
         return Err(e);
     }

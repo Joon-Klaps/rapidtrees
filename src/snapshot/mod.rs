@@ -29,6 +29,7 @@
 //! Pairwise distances then run on the `u32` IDs alone; see [`crate::distances`].
 
 mod build;
+mod clade_refs;
 mod clades;
 mod export;
 mod fingerprint;
@@ -39,9 +40,11 @@ use build::{Part, Snapshot};
 use fingerprint::{build_leaf_index, taxon_labels};
 use intern::Interner;
 
+pub use export::CladeRefBytes;
 pub(crate) use intern::InternSnap;
 
 use crate::par::*;
+use clade_refs::CladeRefs;
 use clades::CladeTable;
 use std::collections::HashMap;
 
@@ -72,6 +75,9 @@ pub struct Snapshots {
     /// The canonical leaf set of split ID `i`. Empty when the caller asked not
     /// to build it — see [`Retain`].
     pub(crate) clades: CladeTable,
+    /// The same answer by reference, for the runs built to export it that way
+    /// instead; see [`Snapshots::from_newick_iter_clade_refs`].
+    pub(crate) clade_refs: CladeRefs,
     /// How many trees hold each split, indexed by split ID.
     pub(crate) split_counts: Vec<u32>,
     pub words_per_bitset: usize,
@@ -158,16 +164,55 @@ impl Snapshots {
         Self::from_chunks(entries.into_iter(), rooted, retain, CHUNK_TARGET_BYTES)
     }
 
+    /// [`Self::from_newick_iter_opts`], naming the splits by reference as
+    /// well: the table behind [`Snapshots::build_clade_ref_bytes`] is filled
+    /// on top of whatever `retain` keeps. A run too wide for a leaf set per
+    /// split asks for this with [`Retain::bipartitions`] off.
+    ///
+    /// # Errors
+    /// As [`Self::from_newick_iter_opts`], and when the run holds more than
+    /// 2³¹ trees, which a reference cannot name.
+    pub fn from_newick_iter_clade_refs<'a, T>(
+        entries: impl IntoIterator<Item = (T, &'a HashMap<String, String>)>,
+        rooted: bool,
+        retain: Retain,
+    ) -> Result<Self, String>
+    where
+        T: AsRef<str> + Send + Sync,
+    {
+        Self::build(
+            entries.into_iter(),
+            rooted,
+            retain,
+            true,
+            CHUNK_TARGET_BYTES,
+        )
+    }
+
     /// [`Self::from_newick_iter_opts`] with the chunk budget given.
+    fn from_chunks<'a, T>(
+        entries: impl Iterator<Item = (T, &'a HashMap<String, String>)>,
+        rooted: bool,
+        retain: Retain,
+        budget: usize,
+    ) -> Result<Self, String>
+    where
+        T: AsRef<str> + Send + Sync,
+    {
+        Self::build(entries, rooted, retain, false, budget)
+    }
+
+    /// The constructor behind all of the above.
     ///
     /// A chunk is `budget` bytes of text and raw parts, estimated from tree 0
     /// (every tree shares its leaf set, so it is representative), rounded to a
     /// whole number of rounds of the thread pool: never fewer trees than
     /// threads, or wide trees would parse on a few cores while the rest idle.
-    fn from_chunks<'a, T>(
+    fn build<'a, T>(
         mut entries: impl Iterator<Item = (T, &'a HashMap<String, String>)>,
         rooted: bool,
         retain: Retain,
+        clade_refs: bool,
         budget: usize,
     ) -> Result<Self, String>
     where
@@ -220,6 +265,7 @@ impl Snapshots {
             sorted_leaf_names.len(),
             rooted,
             retain,
+            clade_refs,
         );
         interner.push_chunk(vec![first_snap])?;
 
@@ -332,6 +378,7 @@ impl Snapshots {
         Self {
             snapshots: Vec::new(),
             clades: CladeTable::new(),
+            clade_refs: CladeRefs::default(),
             split_counts: Vec::new(),
             words_per_bitset: 0,
             leaf_names: Vec::new(),

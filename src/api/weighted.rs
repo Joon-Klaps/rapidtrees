@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use super::input::{IterInput, collect_snapshots_from_iter, validate_iter_args};
 use super::progress::{ProgressCounter, with_counter};
-use super::{PyRfSnapshotResult, csr_dict, n_pairs};
+use super::{CladeFormat, PyRfSnapshotResult, export_snapshot, n_pairs};
 use crate::snapshot::{Retain, Snapshots};
 
 /// A pairwise weighted metric, as a plain function pointer so WRF and KF can
@@ -35,6 +35,7 @@ fn weighted_pairwise(
             lengths: true,
             bipartitions: false,
         },
+        false,
     )?;
 
     let total = n_pairs(snaps.len());
@@ -53,8 +54,10 @@ fn weighted_pairwise_with_snapshots(
     input: IterInput<'_, '_>,
     progress: Option<Py<ProgressCounter>>,
     metric: WeightedMetric,
+    clade_format: CladeFormat,
 ) -> PyResult<PyRfSnapshotResult> {
-    let snaps = collect_snapshots_from_iter(input, Retain::everything())?;
+    let (retain, clade_refs) = clade_format.retain(true);
+    let snaps = collect_snapshots_from_iter(input, retain, clade_refs)?;
 
     let total = n_pairs(snaps.len());
     let matrix = with_counter(py, progress, total, |counter| metric(&snaps, Some(counter)))?;
@@ -62,8 +65,7 @@ fn weighted_pairwise_with_snapshots(
 
     let n_bip = snaps.n_distinct_splits();
     let leaf_names = snaps.leaf_names.clone();
-    let (sparse, col_to_bip_id) = csr_dict(py, &snaps, true)?;
-    let bip_bytes = snaps.build_bipartition_bytes(&col_to_bip_id);
+    let (sparse, clades) = export_snapshot(py, &snaps, true, clade_format)?;
 
     Ok((
         names,
@@ -71,7 +73,7 @@ fn weighted_pairwise_with_snapshots(
         leaf_names,
         n_bip,
         sparse,
-        PyBytes::new(py, &bip_bytes).into(),
+        clades,
     ))
 }
 
@@ -119,16 +121,20 @@ fn weighted_pairwise_with_snapshots(
 ///         ``.total()`` / ``.fraction()`` reflect live progress. Typically
 ///         polled from another Python thread. See
 ///         ``pairwise_rf_from_newick_iter`` for details.
+///     clade_format: Clade catalog representation — ``"packed"`` (default, format_version=1)
+///         or ``"clade_refs"`` (format_version=2, compact clade reference table dict).
 ///
 /// Returns:
 ///     6-tuple (tree_names, wrf_matrix_bytes, leaf_names, n_bip,
-///     sparse_branch_lengths, bipartition_clade_bytes).
+///     sparse_branch_lengths, clades).
 ///     wrf_matrix_bytes is flat float64 bytes (row-major n×n).
 ///
 /// Raises:
-///     ValueError: If fewer than 2 trees, leaf sets differ, or argument lengths mismatch.
+///     ValueError: If fewer than 2 trees, leaf sets differ, argument lengths mismatch,
+///         or ``clade_format`` is unknown.
 #[pyfunction]
-#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None))]
+#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None, clade_format="packed"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pairwise_wrf_with_snapshots_from_newick_iter(
     py: Python<'_>,
     names: Vec<String>,
@@ -137,7 +143,9 @@ pub(super) fn pairwise_wrf_with_snapshots_from_newick_iter(
     map_indices: Vec<usize>,
     rooted: bool,
     progress: Option<Py<ProgressCounter>>,
+    clade_format: &str,
 ) -> PyResult<PyRfSnapshotResult> {
+    let format = CladeFormat::parse(clade_format)?;
     validate_iter_args(&names, &map_indices, &translate_maps)?;
     let input = IterInput {
         newick_iter,
@@ -145,7 +153,7 @@ pub(super) fn pairwise_wrf_with_snapshots_from_newick_iter(
         map_indices: &map_indices,
         rooted,
     };
-    weighted_pairwise_with_snapshots(py, names, input, progress, Snapshots::pairwise_wrf)
+    weighted_pairwise_with_snapshots(py, names, input, progress, Snapshots::pairwise_wrf, format)
 }
 
 /// Compute pairwise KF distances and export a branch-length matrix in a single pass.
@@ -164,16 +172,20 @@ pub(super) fn pairwise_wrf_with_snapshots_from_newick_iter(
 ///         ``.total()`` / ``.fraction()`` reflect live progress. Typically
 ///         polled from another Python thread. See
 ///         ``pairwise_rf_from_newick_iter`` for details.
+///     clade_format: Clade catalog representation — ``"packed"`` (default, format_version=1)
+///         or ``"clade_refs"`` (format_version=2, compact clade reference table dict).
 ///
 /// Returns:
 ///     6-tuple (tree_names, kf_matrix_bytes, leaf_names, n_bip,
-///     sparse_branch_lengths, bipartition_clade_bytes).
+///     sparse_branch_lengths, clades).
 ///     kf_matrix_bytes is flat float64 bytes (row-major n×n).
 ///
 /// Raises:
-///     ValueError: If fewer than 2 trees, leaf sets differ, or argument lengths mismatch.
+///     ValueError: If fewer than 2 trees, leaf sets differ, argument lengths mismatch,
+///         or ``clade_format`` is unknown.
 #[pyfunction]
-#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None))]
+#[pyo3(signature = (names, newick_iter, translate_maps, map_indices, rooted=false, progress=None, clade_format="packed"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pairwise_kf_with_snapshots_from_newick_iter(
     py: Python<'_>,
     names: Vec<String>,
@@ -182,7 +194,9 @@ pub(super) fn pairwise_kf_with_snapshots_from_newick_iter(
     map_indices: Vec<usize>,
     rooted: bool,
     progress: Option<Py<ProgressCounter>>,
+    clade_format: &str,
 ) -> PyResult<PyRfSnapshotResult> {
+    let format = CladeFormat::parse(clade_format)?;
     validate_iter_args(&names, &map_indices, &translate_maps)?;
     let input = IterInput {
         newick_iter,
@@ -190,7 +204,7 @@ pub(super) fn pairwise_kf_with_snapshots_from_newick_iter(
         map_indices: &map_indices,
         rooted,
     };
-    weighted_pairwise_with_snapshots(py, names, input, progress, Snapshots::pairwise_kf)
+    weighted_pairwise_with_snapshots(py, names, input, progress, Snapshots::pairwise_kf, format)
 }
 
 /// Compute pairwise Weighted Robinson-Foulds distances from a lazy Python iterator.

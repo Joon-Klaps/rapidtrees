@@ -400,3 +400,81 @@ fn invalid_args_raise_value_error() {
         assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
     });
 }
+
+#[test]
+fn clade_refs_format_works_across_all_snapshot_endpoints_and_rejects_unknown() {
+    ensure_python();
+    Python::attach(|py| {
+        let m = py.import("rapidtrees").unwrap();
+        let (names, trees) = fixture(py);
+        let translate_maps = PyList::new(py, [PyDict::new(py)]).unwrap();
+        let map_indices = PyList::new(py, [0i64, 0, 0]).unwrap();
+
+        for (func_name, expect_lengths) in [
+            ("pairwise_rf_with_snapshots_from_newick_iter", false),
+            ("pairwise_wrf_with_snapshots_from_newick_iter", true),
+            ("pairwise_kf_with_snapshots_from_newick_iter", true),
+        ] {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("clade_format", "clade_refs").unwrap();
+            let res = m
+                .getattr(func_name)
+                .unwrap()
+                .call(
+                    (
+                        names.clone(),
+                        trees.clone().try_iter().unwrap(),
+                        translate_maps.clone(),
+                        map_indices.clone(),
+                    ),
+                    Some(&kwargs),
+                )
+                .unwrap();
+
+            let n_clades: usize = res.get_item(3).unwrap().extract().unwrap();
+            let csr = res.get_item(4).unwrap();
+            let version: u8 = csr.get_item("format_version").unwrap().extract().unwrap();
+            assert_eq!(version, 2, "{func_name}");
+            assert_eq!(
+                csr.contains("lengths").unwrap(),
+                expect_lengths,
+                "{func_name}"
+            );
+
+            let refs = res.get_item(5).unwrap();
+            let encoding: String = refs.get_item("encoding").unwrap().extract().unwrap();
+            let n_trees: usize = refs.get_item("n_trees").unwrap().extract().unwrap();
+            let n_leaves: usize = refs.get_item("n_leaves").unwrap().extract().unwrap();
+            let leaf_orders: Vec<u8> = refs.get_item("leaf_orders").unwrap().extract().unwrap();
+            let clade_tree: Vec<u8> = refs.get_item("clade_tree").unwrap().extract().unwrap();
+            let clade_start: Vec<u8> = refs.get_item("clade_start").unwrap().extract().unwrap();
+            let clade_size: Vec<u8> = refs.get_item("clade_size").unwrap().extract().unwrap();
+
+            assert_eq!(encoding, "clade_refs");
+            assert_eq!((n_trees, n_leaves), (3, 3));
+            assert_eq!(leaf_orders.len(), n_trees * n_leaves * 4);
+            let n_internal = n_clades - n_leaves;
+            assert_eq!(clade_tree.len(), n_internal * 4);
+            assert_eq!(clade_start.len(), n_internal * 4);
+            assert_eq!(clade_size.len(), n_internal * 4);
+
+            // Unknown clade_format must raise ValueError.
+            let bad = PyDict::new(py);
+            bad.set_item("clade_format", "bogus").unwrap();
+            let err = m
+                .getattr(func_name)
+                .unwrap()
+                .call(
+                    (
+                        names.clone(),
+                        trees.clone().try_iter().unwrap(),
+                        translate_maps.clone(),
+                        map_indices.clone(),
+                    ),
+                    Some(&bad),
+                )
+                .expect_err("expected ValueError for invalid clade_format");
+            assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        }
+    });
+}
