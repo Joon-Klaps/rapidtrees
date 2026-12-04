@@ -77,15 +77,32 @@ impl Snapshots {
         self.build_csr(true)
     }
 
-    /// Shared CSR builder; `lengths` is empty unless `with_lengths` is set and
-    /// the collection kept its branch lengths ([`Retain::lengths`](super::Retain::lengths)).
+    /// The CSR in packed column order; see [`Snapshots::csr`] for the buffers.
     pub(crate) fn build_csr(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<usize>) {
         let (id_to_col, col_to_bip_id) = self.column_order();
         // Without a clade table (`Retain::bipartitions` off) there are no columns, as in the dense builders.
-        if col_to_bip_id.is_empty() {
-            let row_offsets = vec![0u8; (self.snapshots.len() + 1) * size_of::<u64>()];
-            return (row_offsets, Vec::new(), Vec::new(), col_to_bip_id);
-        }
+        let (row_offsets, column_indices, lengths) = if col_to_bip_id.is_empty() {
+            self.no_columns()
+        } else {
+            self.csr(with_lengths, Some(&id_to_col))
+        };
+        (row_offsets, column_indices, lengths, col_to_bip_id)
+    }
+
+    /// The CSR of a collection that names no splits: every row empty.
+    fn no_columns(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let row_offsets = vec![0u8; (self.snapshots.len() + 1) * size_of::<u64>()];
+        (row_offsets, Vec::new(), Vec::new())
+    }
+
+    /// Shared CSR builder: `(row_offsets, column_indices, lengths)`, each
+    /// tree's splits in ascending column order.
+    ///
+    /// `id_to_col[split_id]` is a split's column; `None` keeps the split IDs
+    /// themselves as the columns. `lengths` is empty unless `with_lengths` is
+    /// set and every tree kept a length per split: a collection read without
+    /// [`Retain::lengths`](super::Retain::lengths) has none to give.
+    fn csr(&self, with_lengths: bool, id_to_col: Option<&[usize]>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let with_lengths = with_lengths
             && (self.snapshots.iter()).all(|snap| snap.lengths.len() == snap.n_splits());
         let row_lens: Vec<usize> = self.snapshots.iter().map(InternSnap::n_splits).collect();
@@ -100,7 +117,7 @@ impl Snapshots {
             .zip(split_rows(&mut column_indices, &row_lens, size_of::<u32>()))
             .zip(split_rows(&mut lengths, &row_lens, length_width))
             .for_each(|((snap, columns), values)| {
-                let entries = sorted_row(snap, &id_to_col);
+                let entries = sorted_row(snap, id_to_col);
                 write_ne(columns, entries.iter().map(|&(col, _)| col.to_ne_bytes()));
                 write_ne(
                     values,
@@ -117,7 +134,7 @@ impl Snapshots {
             }))
             .flat_map(u64::to_ne_bytes)
             .collect();
-        (row_offsets, column_indices, lengths, col_to_bip_id)
+        (row_offsets, column_indices, lengths)
     }
 
     /// Build a flat row-major branch-length matrix `(n_trees × n_bip)` as native-endian
@@ -198,14 +215,16 @@ impl Snapshots {
     }
 }
 
-/// One tree's splits as `(column, position)` pairs in ascending column order, where `position` indexes [`InternSnap::ids`] and so also `lengths`.
-fn sorted_row(snap: &InternSnap, id_to_col: &[usize]) -> Vec<(u32, u32)> {
+/// One tree's splits as `(column, position)` pairs in ascending column order, where `position` indexes [`InternSnap::ids`] and so also `lengths`. Without `id_to_col` a split's column is its ID.
+fn sorted_row(snap: &InternSnap, id_to_col: Option<&[usize]>) -> Vec<(u32, u32)> {
     let mut row: Vec<(u32, u32)> = snap
         .ids()
         .zip(0..)
-        .map(|(id, pos)| (id_to_col[id as usize] as u32, pos))
+        .map(|(id, pos)| (id_to_col.map_or(id, |cols| cols[id as usize] as u32), pos))
         .collect();
-    row.sort_unstable();
+    // As their own columns the pendants lead the row, already in order.
+    let sorted = id_to_col.map_or(snap.pendants as usize, |_| 0);
+    row[sorted..].sort_unstable();
     row
 }
 
