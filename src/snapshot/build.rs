@@ -6,8 +6,10 @@
 //! `label(A′) = total ^ label(A)`, so a bipartition's canonical form is
 //! `min(h, h ^ total)`, computed without touching either leaf set. Leaves are
 //! numbered in traversal order, which keeps every subtree a contiguous run of
-//! `leaf_order` — that run is how [`Snapshot::push_canonical`] recovers a
-//! split's leaf set later, once per *distinct* split.
+//! `leaf_order` — that run is what a split's clade reference points at: the
+//! interner keeps the tree's `leaf_order` and records `(tree, first, size)`
+//! once per *distinct* split, so no leaf set is ever copied out; see
+//! [`super::clades`].
 
 use super::fingerprint::Fingerprint;
 
@@ -75,13 +77,18 @@ impl Snapshot {
     }
 
     /// Materialise one part's canonical leaf set in ascending order.
+    ///
+    /// The tests' oracle for [`Snapshot::is_inverted`] and the clade references
+    /// built from it, so it must not share their shortcut: it finds leaf 0 by
+    /// scanning the run instead of trusting `leaf0_pos`.
     #[cfg(test)]
     pub(super) fn canonical_leaves(&self, part: &Part, rooted_mode: bool) -> Vec<u32> {
         let (lo, hi) = (
             part.first as usize,
             part.first as usize + part.size as usize,
         );
-        let mut leaves = if self.is_inverted(part, rooted_mode) {
+        let holds_leaf0 = self.leaf_order[lo..hi].contains(&0);
+        let mut leaves = if !rooted_mode && part.size > 1 && holds_leaf0 {
             let mut out = Vec::with_capacity(self.leaf_order.len() - (hi - lo));
             out.extend_from_slice(&self.leaf_order[..lo]);
             out.extend_from_slice(&self.leaf_order[hi..]);

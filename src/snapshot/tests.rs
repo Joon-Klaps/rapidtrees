@@ -1725,8 +1725,14 @@ fn csr_interned_and_clade_ref_bytes_match_packed_export() {
     for rooted in [false, true] {
         let snaps = snaps_opts(&trees, rooted, true);
         let (offsets_b, cols_b, lens_b) = snaps.build_csr_interned(true);
-        let (n_trees, n_leaves, orders_b, c_tree_b, c_start_b, c_size_b) =
-            snaps.build_clade_ref_bytes();
+        let CladeRefBytes {
+            n_trees,
+            n_leaves,
+            leaf_orders: orders_b,
+            clade_tree: c_tree_b,
+            clade_start: c_start_b,
+            clade_size: c_size_b,
+        } = snaps.build_clade_ref_bytes();
 
         assert_eq!(n_trees, trees.len());
         assert_eq!(n_leaves, 4);
@@ -1818,7 +1824,31 @@ fn csr_interned_without_bipartitions_is_empty() {
     let (offsets, cols, lens) = snaps.build_csr_interned(false);
     assert_eq!(decode(&offsets, u64::from_ne_bytes), [0, 0, 0]);
     assert!(cols.is_empty() && lens.is_empty());
-    let (n_trees, n_leaves, orders, c_tree, c_start, c_size) = snaps.build_clade_ref_bytes();
-    assert_eq!((n_trees, n_leaves), (0, 0));
-    assert!(orders.is_empty() && c_tree.is_empty() && c_start.is_empty() && c_size.is_empty());
+    let table = snaps.build_clade_ref_bytes();
+    assert_eq!((table.n_trees, table.n_leaves), (0, 0));
+    assert!(table.leaf_orders.is_empty() && table.clade_tree.is_empty());
+    assert!(table.clade_start.is_empty() && table.clade_size.is_empty());
+}
+
+/// A collection that kept bipartitions but no branch lengths has none to
+/// export: asked for them, both CSR builders hand back the columns and an
+/// empty `lengths` rather than indexing lengths that were never stored.
+#[test]
+fn csr_asked_for_lengths_that_were_not_kept_leaves_them_empty() {
+    let trees = [
+        "((A:1,B:2):5,(C:3,D:4):6);",
+        "((A:7,C:8):9,(B:10,D:11):12);",
+    ];
+    let snaps = snaps_opts(&trees, false, false);
+
+    let (offsets, cols, lens) = snaps.build_csr_interned(true);
+    assert_eq!(decode(&offsets, u64::from_ne_bytes), [0, 5, 10]);
+    assert_eq!(cols.len(), 10 * size_of::<u32>());
+    assert!(lens.is_empty());
+    assert_eq!(snaps.build_csr_interned(false), (offsets, cols, lens));
+
+    let (offsets, cols, lens, _) = snaps.build_sparse_branch_length_matrix();
+    assert_eq!(decode(&offsets, u64::from_ne_bytes), [0, 5, 10]);
+    assert_eq!(cols.len(), 10 * size_of::<u32>());
+    assert!(lens.is_empty());
 }

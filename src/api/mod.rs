@@ -92,16 +92,15 @@ pub(super) fn export_snapshot(
                 &column_indices,
                 with_lengths.then_some(&lengths),
             )?;
-            let (n_trees, n_leaves, leaf_orders, clade_tree, clade_start, clade_size) =
-                snaps.build_clade_ref_bytes();
+            let table = snaps.build_clade_ref_bytes();
             let refs = PyDict::new(py);
             refs.set_item("encoding", "clade_refs")?;
-            refs.set_item("n_trees", n_trees)?;
-            refs.set_item("n_leaves", n_leaves)?;
-            refs.set_item("leaf_orders", PyBytes::new(py, &leaf_orders))?;
-            refs.set_item("clade_tree", PyBytes::new(py, &clade_tree))?;
-            refs.set_item("clade_start", PyBytes::new(py, &clade_start))?;
-            refs.set_item("clade_size", PyBytes::new(py, &clade_size))?;
+            refs.set_item("n_trees", table.n_trees)?;
+            refs.set_item("n_leaves", table.n_leaves)?;
+            refs.set_item("leaf_orders", PyBytes::new(py, &table.leaf_orders))?;
+            refs.set_item("clade_tree", PyBytes::new(py, &table.clade_tree))?;
+            refs.set_item("clade_start", PyBytes::new(py, &table.clade_start))?;
+            refs.set_item("clade_size", PyBytes::new(py, &table.clade_size))?;
             Ok((sparse, refs.into_any().unbind()))
         }
     }

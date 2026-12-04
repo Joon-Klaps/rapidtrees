@@ -39,6 +39,7 @@ use build::{Part, Snapshot};
 use fingerprint::{build_leaf_index, taxon_labels};
 use intern::Interner;
 
+pub use export::CladeRefBytes;
 pub(crate) use intern::InternSnap;
 
 use crate::par::*;
@@ -81,15 +82,17 @@ pub struct Snapshots {
 
 /// What to keep besides the split IDs themselves.
 ///
-/// Neither is read by the distance kernels, and both cost real work: branch
-/// lengths are `~n_bip × 8` bytes per tree, and materialising a bipartition is
-/// an `O(subtree)` walk per distinct split. A path that computes a matrix and
-/// exports nothing wants both off.
+/// Neither is read by the distance kernels, and both cost memory: branch
+/// lengths are `~n_bip × 8` bytes per tree, and naming the bipartitions keeps
+/// every tree's leaf order, `n_leaves × 4` bytes per tree, plus 12 bytes per
+/// distinct internal split. A path that computes a matrix and exports nothing
+/// wants both off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retain {
     /// Per-edge branch lengths. Required by WRF and KF; dead weight for RF.
     pub lengths: bool,
-    /// The canonical leaf set per distinct split. Required only to export a
+    /// Which taxa each distinct split names, as a reference into the leaf
+    /// order of the first tree that held it. Required only to export a
     /// bipartition table to Python or to order export columns.
     pub bipartitions: bool,
 }

@@ -1,13 +1,42 @@
 //! Flat byte buffers for the Python side: which split is in which tree, what
 //! each edge is worth, and which taxa each split names.
 //!
-//! Every builder here shares one column order — ascending packed leaf set,
-//! stable across calls on the same tree set — so their buffers can be
-//! indexed against each other and against `leaf_names`.
+//! Every builder here but the interned pair ([`Snapshots::build_csr_interned`],
+//! [`Snapshots::build_clade_ref_bytes`]) shares one column order — ascending
+//! packed leaf set, stable across calls on the same tree set — so their
+//! buffers can be indexed against each other and against `leaf_names`.
 
 use super::clades::cmp_packed;
 use super::{InternSnap, Snapshots};
 use crate::par::*;
+
+/// The clade reference table as flat native-endian `u32` byte buffers: what
+/// [`Snapshots::build_clade_ref_bytes`] returns.
+///
+/// Column `c` of [`Snapshots::build_csr_interned`] names tip `c` when
+/// `c < n_leaves`. Otherwise entry `c - n_leaves` of the three `clade_*`
+/// buffers names an internal split, as the span
+/// `leaf_orders[tree][clade_start..clade_start + clade_size]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CladeRefBytes {
+    /// Number of trees: the rows of `leaf_orders`.
+    pub n_trees: usize,
+    /// Number of taxa: the row width of `leaf_orders`, and the number of tip
+    /// columns.
+    pub n_leaves: usize,
+    /// `u32[n_trees, n_leaves]`, row-major: each tree's leaf indices in the
+    /// pre-order it was read in.
+    pub leaf_orders: Vec<u8>,
+    /// `u32` per internal split: the tree whose leaf order the span lies in,
+    /// in the low 31 bits. Bit 31 is set when the canonical unrooted side is
+    /// the complement of the span.
+    pub clade_tree: Vec<u8>,
+    /// `u32` per internal split: where the span starts in that tree's row.
+    pub clade_start: Vec<u8>,
+    /// `u32` per internal split: how many leaves the span holds.
+    pub clade_size: Vec<u8>,
+}
+
 impl Snapshots {
     /// The one column order every builder here shares, in both directions.
     ///
@@ -76,19 +105,47 @@ impl Snapshots {
 
     /// Build the branch-length matrix in compressed sparse-row (CSR) form: `(row_offsets, column_indices, lengths, col_to_bip_id)`.
     ///
-    /// The first two are as in [`Snapshots::build_sparse_presence_matrix`]; `lengths` holds one native-endian `f64` per entry, in the order of `column_indices`. Writing each tree's lengths at its listed columns into a zeroed row reproduces [`Snapshots::build_branch_length_matrix`].
+    /// The first two are as in [`Snapshots::build_sparse_presence_matrix`]; `lengths` holds one native-endian `f64` per entry, in the order of `column_indices`, and is empty for a collection that kept no branch lengths. Writing each tree's lengths at its listed columns into a zeroed row reproduces [`Snapshots::build_branch_length_matrix`].
     pub fn build_sparse_branch_length_matrix(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<usize>) {
         self.build_csr(true)
     }
 
-    /// Shared CSR builder; `lengths` is empty unless `with_lengths` is set.
+    /// The CSR in packed column order; see [`Snapshots::csr`] for the buffers.
     pub(crate) fn build_csr(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<usize>) {
         let (id_to_col, col_to_bip_id) = self.column_order();
+        let (row_offsets, column_indices, lengths) = self.csr(with_lengths, Some(&id_to_col));
+        (row_offsets, column_indices, lengths, col_to_bip_id)
+    }
+
+    /// Build the presence/branch-length CSR directly in interned split-ID order,
+    /// skipping the O(C log C) bit-packed column sort.
+    ///
+    /// Tips occupy columns `0..leaf_names.len()` in alphabetical leaf order;
+    /// internal splits occupy `leaf_names.len()..n_distinct_splits()` in
+    /// deterministic input-only shard order. Column indices are strictly
+    /// ascending within each tree. `lengths` is empty unless `with_lengths` is
+    /// set and the collection kept its branch lengths ([`Retain::lengths`]).
+    ///
+    /// [`Retain::lengths`]: super::Retain::lengths
+    pub fn build_csr_interned(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        self.csr(with_lengths, None)
+    }
+
+    /// Shared CSR builder: `(row_offsets, column_indices, lengths)`, each
+    /// tree's splits in ascending column order.
+    ///
+    /// `id_to_col[split_id]` is a split's column; `None` keeps the split IDs
+    /// themselves as the columns. `lengths` is empty unless `with_lengths` is
+    /// set and every tree kept a length per split: a collection read without
+    /// [`Retain::lengths`](super::Retain::lengths) has none to give.
+    fn csr(&self, with_lengths: bool, id_to_col: Option<&[usize]>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         // Without a clade table (`Retain::bipartitions` off) there are no columns, as in the dense builders.
-        if col_to_bip_id.is_empty() {
+        if self.clade_refs.is_empty() {
             let row_offsets = vec![0u8; (self.snapshots.len() + 1) * size_of::<u64>()];
-            return (row_offsets, Vec::new(), Vec::new(), col_to_bip_id);
+            return (row_offsets, Vec::new(), Vec::new());
         }
+        let with_lengths = with_lengths
+            && (self.snapshots.iter()).all(|snap| snap.lengths.len() == snap.n_splits());
         let row_lens: Vec<usize> = self.snapshots.iter().map(InternSnap::n_splits).collect();
         let n_entries: usize = row_lens.iter().sum();
         // Without lengths every tree gets an empty slice, so `snap.lengths` is never read.
@@ -101,7 +158,7 @@ impl Snapshots {
             .zip(split_rows(&mut column_indices, &row_lens, size_of::<u32>()))
             .zip(split_rows(&mut lengths, &row_lens, length_width))
             .for_each(|((snap, columns), values)| {
-                let entries = sorted_row(snap, &id_to_col);
+                let entries = sorted_row(snap, id_to_col);
                 write_ne(columns, entries.iter().map(|&(col, _)| col.to_ne_bytes()));
                 write_ne(
                     values,
@@ -118,87 +175,23 @@ impl Snapshots {
             }))
             .flat_map(u64::to_ne_bytes)
             .collect();
-        (row_offsets, column_indices, lengths, col_to_bip_id)
-    }
-
-    /// Build the presence/branch-length CSR directly in interned split-ID order,
-    /// skipping the O(C log C) bit-packed column sort.
-    ///
-    /// Tips occupy columns `0..leaf_names.len()` in alphabetical leaf order;
-    /// internal splits occupy `leaf_names.len()..n_distinct_splits()` in
-    /// deterministic input-only shard order. Column indices are strictly
-    /// ascending within each tree, and `lengths` is empty unless `with_lengths`
-    /// is set.
-    pub fn build_csr_interned(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        if self.clade_refs.is_empty() {
-            let row_offsets = vec![0u8; (self.snapshots.len() + 1) * size_of::<u64>()];
-            return (row_offsets, Vec::new(), Vec::new());
-        }
-        let row_lens: Vec<usize> = self.snapshots.iter().map(InternSnap::n_splits).collect();
-        let n_entries: usize = row_lens.iter().sum();
-        let length_width = if with_lengths { size_of::<f64>() } else { 0 };
-        let mut column_indices = vec![0u8; n_entries * size_of::<u32>()];
-        let mut lengths = vec![0u8; n_entries * length_width];
-
-        self.snapshots
-            .par_iter()
-            .zip(split_rows(&mut column_indices, &row_lens, size_of::<u32>()))
-            .zip(split_rows(&mut lengths, &row_lens, length_width))
-            .for_each(|((snap, columns), values)| {
-                let p = snap.pendants as usize;
-                let (tip_cols, int_cols) = columns.split_at_mut(p * size_of::<u32>());
-                write_ne(tip_cols, (0..snap.pendants).map(u32::to_ne_bytes));
-
-                let mut internal: Vec<(u32, u32)> = snap
-                    .split_ids
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, &id)| (id, (p + slot) as u32))
-                    .collect();
-                internal.sort_unstable();
-                write_ne(int_cols, internal.iter().map(|&(id, _)| id.to_ne_bytes()));
-
-                if with_lengths {
-                    let (tip_vals, int_vals) = values.split_at_mut(p * size_of::<f64>());
-                    write_ne(tip_vals, snap.lengths[..p].iter().map(|v| v.to_ne_bytes()));
-                    write_ne(
-                        int_vals,
-                        internal
-                            .iter()
-                            .map(|&(_, pos)| snap.lengths[pos as usize].to_ne_bytes()),
-                    );
-                }
-            });
-
-        let row_offsets = std::iter::once(0)
-            .chain(row_lens.iter().scan(0u64, |end, &n| {
-                *end += n as u64;
-                Some(*end)
-            }))
-            .flat_map(u64::to_ne_bytes)
-            .collect();
         (row_offsets, column_indices, lengths)
     }
 
     /// Export the compact clade reference table as flat native-endian `u32` byte
     /// buffers, matching the column order of [`Snapshots::build_csr_interned`].
     ///
-    /// Returns `(n_trees, n_leaves, leaf_orders, clade_tree, clade_start, clade_size)`:
-    /// - `leaf_orders`: `u32[n_trees, n_leaves]` row-major pre-order leaf indices
-    /// - `clade_tree`, `clade_start`, `clade_size`: `u32[n_clades - n_leaves]`
-    ///   for internal columns `n_leaves..n_clades` (columns `0..n_leaves` are
-    ///   tips matching `leaf_names`). Bit 31 of `clade_tree` is set when the
-    ///   canonical unrooted side is the complement of
-    ///   `leaf_orders[tree][clade_start..clade_start + clade_size]`.
-    pub fn build_clade_ref_bytes(&self) -> (usize, usize, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        (
-            self.clade_refs.n_trees(),
-            self.clade_refs.n_leaves(),
-            u32s_to_ne_bytes(&self.clade_refs.leaf_orders),
-            u32s_to_ne_bytes(&self.clade_refs.clade_tree),
-            u32s_to_ne_bytes(&self.clade_refs.clade_start),
-            u32s_to_ne_bytes(&self.clade_refs.clade_size),
-        )
+    /// Every buffer is empty, and both counts `0`, for a collection that kept
+    /// no bipartitions. See [`CladeRefBytes`] for the layout.
+    pub fn build_clade_ref_bytes(&self) -> CladeRefBytes {
+        CladeRefBytes {
+            n_trees: self.clade_refs.n_trees(),
+            n_leaves: self.clade_refs.n_leaves(),
+            leaf_orders: u32s_to_ne_bytes(&self.clade_refs.leaf_orders),
+            clade_tree: u32s_to_ne_bytes(&self.clade_refs.clade_tree),
+            clade_start: u32s_to_ne_bytes(&self.clade_refs.clade_start),
+            clade_size: u32s_to_ne_bytes(&self.clade_refs.clade_size),
+        }
     }
 
     /// Build a flat row-major branch-length matrix `(n_trees × n_bip)` as native-endian
@@ -289,12 +282,12 @@ fn u32s_to_ne_bytes(values: &[u32]) -> Vec<u8> {
     out
 }
 
-/// One tree's splits as `(column, position)` pairs in ascending column order, where `position` indexes [`InternSnap::ids`] and so also `lengths`.
-fn sorted_row(snap: &InternSnap, id_to_col: &[usize]) -> Vec<(u32, u32)> {
+/// One tree's splits as `(column, position)` pairs in ascending column order, where `position` indexes [`InternSnap::ids`] and so also `lengths`. Without `id_to_col` a split's column is its ID.
+fn sorted_row(snap: &InternSnap, id_to_col: Option<&[usize]>) -> Vec<(u32, u32)> {
     let mut row: Vec<(u32, u32)> = snap
         .ids()
         .zip(0..)
-        .map(|(id, pos)| (id_to_col[id as usize] as u32, pos))
+        .map(|(id, pos)| (id_to_col.map_or(id, |cols| cols[id as usize] as u32), pos))
         .collect();
     row.sort_unstable();
     row

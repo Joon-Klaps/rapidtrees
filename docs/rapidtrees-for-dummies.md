@@ -247,6 +247,7 @@ A `Snapshot` is one tree's edges after filtering, canonicalizing and merging dup
 struct Snapshot {
     parts: Vec<Part>,       // post-order, duplicates merged
     leaf_order: Vec<u32>,   // traversal-order leaf indices
+    leaf0_pos: u32,         // where leaf 0 sits in leaf_order (see Step 10)
     words: usize,           // ⌈n_leaves / 64⌉
 }
 ```
@@ -256,7 +257,7 @@ Two things happen as each part is emitted:
 1. **Sort out the trivial splits.** `size == 1` is a pendant (kept). `size == n − 1` is a pendant's complement, which takes the pendant's key for step 2 to merge. `size == n` splits nothing (dropped). All decided by integer comparison on `size`.
 2. **Merge duplicates.** In a rooted binary tree both children of the root canonicalize to the *same* split; without merging, RF would come out inflated by 2 versus phangorn's `RF.dist(rooted=FALSE)`. When two parts merge, their branch lengths are summed, and when one of them is a leaf the merged part is that leaf's pendant. Those two children are the only way two parts of an ordinary tree can share a key, so the reader merges them directly. A unary node (one child) repeats its child's split too; that is rare, and the reader falls back to sorting the tree's parts by key and merging equal ones. In rooted mode the root's two children are different clades and stay apart. There a unary node's part is emitted straight after its child's, so merging neighbours is enough, and a unary root's only child is dropped, since it holds every taxon and a rooted tree has no root clade.
 
-`Snapshot` is deliberately **short-lived**: built per tree, handed straight to the interner, dropped. Trees are processed in chunks sized to a memory budget, and never to fewer trees than there are threads, so peak memory stays near the *deduplicated* footprint instead of holding every tree's raw data at once.
+`Snapshot` is deliberately **short-lived**: built per tree, handed straight to the interner, dropped. Only its `leaf_order` can outlive it, and only in a run that has to name its splits (Step 10). Trees are processed in chunks sized to a memory budget, and never to fewer trees than there are threads, so peak memory stays near the *deduplicated* footprint instead of holding every tree's raw data at once.
 
 The file is streamed the same way. A background thread reads it a tree at a time, each tree staying in the line it was read into, and a chunk's text is dropped as soon as the chunk is parsed. The input never has to fit in memory, which matters most for BEAST output, where the `[&...]` annotations are most of the bytes.
 
@@ -386,33 +387,57 @@ If fingerprints replaced bitsets everywhere, what says *which taxa* a split actu
 
 Not the fingerprint. It's a one-way summary — you cannot read `{C,D}` back out of a `u128`. And you need that answer: `presence.mean(axis=0)` gives you "split 4711 is in 87% of trees", which is useless until you can say that split 4711 *is* `{C,D}`. Clade-frequency and consensus-tree diagnostics live on exactly this.
 
-So the run keeps one **clade table**: the canonical leaf set of every **distinct split** — not per node, not per tree — recovered from that split's `first`/`size` run in `leaf_order`, with the tree already dropped.
+So the run keeps one **clade reference table**, and it copies no leaf set at all. A split's leaves already sit in a contiguous run of its tree's `leaf_order` (Step 4), so the table keeps every tree's `leaf_order` and gives each **distinct split** three numbers:
 
 ```text
-Old bitset-DFS   built a leaf set once per node, per tree   (~2n × T)
-Today            once per distinct split                     (e)
+(tree, first, size)   →   leaf_orders[tree][first .. first + size]
 ```
 
-### Why leaf indices, not a bitset
+`tree` is the first tree that held the split. Recording a new split is three pushes, whatever the size of its clade, and a split seen again records nothing. Pendants need no entry at all: split `k` is `{k}`.
 
-The obvious storage is one bit per leaf. It was the original choice, and it is the wrong one at scale, because a bit-packed set costs `⌈n/64⌉` words **whether it names three taxa or three thousand** — so the table grows as `e × n`.
+```text
+Old bitset-DFS     built a leaf set once per node, per tree      (~2n × T)
+Leaf-index table   copied a leaf set once per distinct split     (Σ size)
+Today              copies none: 12 bytes per distinct split      (e)
+```
 
-And most splits are tiny. Measured on random trees, the median clade holds **3 taxa at every taxon count**:
+### Why a reference, not a copy
 
-| taxa | splits | median clade | bit-packed | leaf indices | |
-| ---: | ---: | ---: | ---: | ---: | --- |
-| 250 | 3 197 | 3 | 100 K | 111 K | bit-packing marginally ahead |
-| 500 | 6 450 | 3 | 403 K | 251 K | **1.6× smaller** |
-| 1 000 | 12 956 | 3 | 1 620 K | 563 K | **2.9× smaller** |
-| 4 000 | 51 940 | 3 | 25 564 K | 2 805 K | **9.1× smaller** |
+Two layouts came before this one, and each grew with something it should not.
 
-Storing the indices costs `size × 4` bytes and stops tracking `n` altogether. They live in one flat `Vec<u32>` with an offsets array rather than a `Vec<Vec<u32>>`, because a per-split `Vec` header is 24 bytes — more than the leaf indices it would point at.
+**One bit per leaf.** A bit-packed set costs `⌈n/64⌉` words **whether it names three taxa or three thousand**, so the table grows as `e × n`.
 
-Bit packing still happens, but at the very edge: `build_bipartition_bytes` packs each row on its way out, because that is the wire format `np.unpackbits` expects. Nothing upstream of that ever sees a bit.
+**One list of leaf indices per split.** That costs `size × 4` bytes, which looks cheap because most clades of a tree are small. But the canonical side of a split is not its smaller side. It is the side without leaf 0, and on the ladder-like trees a BEAST run samples, that side can be a large share of the taxa. The table drifts back towards `e × n`.
+
+The reference table costs
+
+| What | Bytes |
+| --- | --- |
+| every tree's `leaf_order` | `T × n × 4` |
+| one `(tree, first, size)` per distinct internal split | `(e − n) × 12` |
+
+and neither line multiplies splits by taxa. The price is the first line: it is paid per tree, even in a run whose trees share nearly every split, where a copy per distinct split would have been smaller. It is about what each tree's own `u32` split IDs already cost (Step 7), so it adds to the collection without ever dominating it.
+
+### The complement bit
+
+The canonical side excludes leaf 0. When a split's run *holds* leaf 0, the canonical side is everything outside the run: `leaf_orders[tree][..first]` followed by `leaf_orders[tree][first + size..]`. Bit 31 of the `tree` entry says so, which is why a run that keeps this table is limited to 2³¹ trees.
+
+Deciding it costs no scan. Each `Snapshot` notes where leaf 0 landed in its `leaf_order` (`leaf0_pos`), so "does this run hold leaf 0" is two integer compares. Rooted runs never set the bit: a rooted clade is the subtree as read.
+
+### Two ways out
+
+The table leaves the library in one of two formats, chosen by `clade_format`:
+
+| `clade_format` | What Python gets | Bytes |
+| --- | --- | --- |
+| `"packed"` (default) | one bit-packed row per split | `e × ⌈n/8⌉` |
+| `"clade_refs"` | the table as it is: the leaf orders and three `u32` arrays | `T × n × 4 + (e − n) × 12` |
+
+Bit packing therefore happens only at the very edge: `build_bipartition_bytes` walks each reference and packs a row on its way out, because that is the wire format `np.unpackbits` expects. Nothing upstream of that ever sees a bit. `"clade_refs"` skips even that, and wins on size once the run has many distinct splits per tree, which is what many taxa usually bring.
 
 ### The one subtlety: column order
 
-Export columns are sorted so the same tree set always yields the same column indices. That order was defined by comparing packed `u64` words, and it has to stay *exactly* the same or every caller's column indices shift under them.
+Packed export columns are sorted so the same tree set always yields the same column indices. That order was defined by comparing packed `u64` words, and it has to stay *exactly* the same or every caller's column indices shift under them.
 
 Word comparison runs low-to-high, and each word is compared by value — so the **lowest differing word** decides, and within it the **highest differing bit**. Those pull in opposite directions, which makes one case counter-intuitive:
 
@@ -421,6 +446,8 @@ Word comparison runs low-to-high, and each word is compared by value — so the 
 ```
 
 Leaf 63 is the top bit of word 0; leaf 64 is the bottom bit of word 1. Word 0 is compared first and `{64}` has nothing there, so it loses. `cmp_packed` reproduces this from two index runs without packing anything, and a test checks it against real packed bits over every subset of a 3-word universe.
+
+That is the `"packed"` order. `"clade_refs"` does not sort: its columns are the split IDs themselves, the tips at `0..n` and then the internal splits as the interner numbered them (Step 7). A split's ID follows from where the split was first seen, so this order belongs to the trees *in the order they were given*: the same trees in another order, or a subset of them, number their columns differently. Match columns across two such calls by leaf set, never by index.
 
 ### The export for our example
 
@@ -433,7 +460,7 @@ Decoded — note the canonical side always excludes leaf 0 (`A`):
                                           col 12: {C,D,E,F,G} in t1 ✓  t2 ✓
 ```
 
-That last row is the `{A,B}` split — stored as its complement, because the canonical side is the one without leaf `A`. Taking that complement costs no set arithmetic either: leaves are numbered in traversal order, so a subtree owns a contiguous run of `leaf_order` and everything *else* is simply the rest of the array.
+That last row is the `{A,B}` split — exported as its complement, because the canonical side is the one without leaf `A`. Taking that complement costs no set arithmetic either: leaves are numbered in traversal order, so a subtree owns a contiguous run of `leaf_order` and everything *else* is simply the rest of the array.
 
 ---
 
@@ -447,18 +474,20 @@ That last row is the `{A,B}` split — stored as its complement, because the can
             │            ')'       → fp = XOR of children
             │            key = min(fp, fp ^ total)
             ▼
-    Snapshot { parts, leaf_order }                   ── per tree, dropped after interning
+    Snapshot { parts, leaf_order }                   ── per tree; parts dropped after interning
             │
             │  [intern]  dedupe by (fingerprint, smaller-side size)
             │            assign u32 IDs, 256 shards in parallel
-            │            record ONE leaf set per new split
+            │            record ONE (tree, first, size) per new split,
+            │            keep the tree's leaf_order for it to point into
             ▼
     InternSnap { split_ids, lengths }                ── per tree, KEPT
             │
             ├──[distances]── one dense row per tree    →  RF / WRF / KF matrix
             │
             └──[export]───── presence matrix, branch-length matrix,
-                             bipartition bytes            →  Python / NumPy
+                             bipartition bytes or
+                             clade reference table        →  Python / NumPy
 ```
 
 The shape to remember: **all the expensive work happens once per tree, and everything in the `T(T−1)/2` loop is integer arithmetic.**
@@ -472,7 +501,7 @@ The shape to remember: **all the expensive work happens once per tree, and every
 | Structure | Type | Size | Purpose |
 | --- | --- | --- | --- |
 | `snapshots` | `Vec<InternSnap>` | `T × n_bip × 4 B` (+ `× 8 B` with lengths) | one tree = its `u32` IDs |
-| `clades` | `CladeTable` | `Σ size × 4 B` | which taxa each split names — **export only** |
+| `clade_refs` | `CladeRefTable` | `T × n × 4 B` + `12 B` per distinct internal split | which taxa each split names — **export only** |
 | `leaf_names` | `Vec<String>` | `n` strings | alphabetical taxon names |
 
 ### Transient (built per tree, then dropped)
@@ -481,7 +510,7 @@ The shape to remember: **all the expensive work happens once per tree, and every
 | --- | --- | --- |
 | `Open` | one node | `(fingerprint, first, children)` while its children are read |
 | `Part` | one edge | `(key, first, size, length)` |
-| `Snapshot` | one tree | all `Part`s, deduplicated |
+| `Snapshot` | one tree | all `Part`s, deduplicated; its `leaf_order` moves into `clade_refs` when bipartitions are kept |
 
 ### The two run-wide tables
 
@@ -516,7 +545,7 @@ Not every path needs everything, and both extras cost real work:
 | `distances/rf.rs` | RF over dense bit-rows plus posting lists |
 | `distances/weighted.rs` | WRF / KF over dense columns plus posting lists |
 | `distances/layout.rs`, `postings.rs`, `boundary.rs`, `matrix.rs` | what both share: the column map, posting lists, the dense/posting cutoff, the symmetric fill |
-| `snapshot/clades.rs` | the export-only leaf-set table, and its packed ordering |
+| `snapshot/clades.rs` | the export-only clade reference table, and the packed column ordering |
 | `io/reader.rs` | NEXUS/Newick file reading, streamed a tree at a time: tree lines, TRANSLATE, burn-in |
 | `io/nexus.rs`, `annotations.rs`, `format.rs` | NEXUS primitives, `[&...]` stripping, format detection |
 | `io/load.rs`, `write.rs` | `read_trees`, `read_tree_file`, `write_matrix_tsv` |
