@@ -422,6 +422,25 @@ Word comparison runs low-to-high, and each word is compared by value — so the 
 
 Leaf 63 is the top bit of word 0; leaf 64 is the bottom bit of word 1. Word 0 is compared first and `{64}` has nothing there, so it loses. `cmp_packed` reproduces this from two index runs without packing anything, and a test checks it against real packed bits over every subset of a 3-word universe.
 
+### The other way out: clade references
+
+A leaf set per split is still a copy, and on very wide trees the copies and the packed rows made from them (`e × ⌈n/8⌉` bytes) are what a run cannot afford. But no copy is needed to *name* a split: its leaves already sit in one contiguous run of the `leaf_order` of the tree it was first seen in.
+
+So a snapshot entry point called with `clade_format="clade_refs"` skips the clade table and keeps a **clade reference table** instead:
+
+```text
+leaf_orders   every tree's leaf_order, back to back     T × n × 4 B
+spans         [tree, start, size] per internal split    (e − n) × 12 B
+```
+
+Split `k < n` is the tip `{k}` and needs no entry. Any other split is `leaf_orders[tree][start..start + size]`. The interner writes the span the moment a split is new, from numbers the `Part` already carries, so nothing is copied and nothing is sorted.
+
+The canonical side still excludes leaf 0. When a split's run *holds* leaf 0, its leaves are everything outside the run, and bit 31 of `tree` says so. That bit is why such a run is limited to 2³¹ trees. Rooted runs never set it: a rooted clade is the subtree as read.
+
+The size no longer depends on how large the clades are, only on how many trees and splits there are. It is far smaller for a few very wide trees, and can be larger than the packed rows for many small trees that share most of their splits.
+
+One thing changes for the caller: the columns. They are not sorted, they are the split IDs themselves — the tips at `0..n`, then the internal splits as the interner numbered them (Step 7). A split's ID follows from where the split was first seen, so this order belongs to the trees *in the order they were given*: the same trees in another order, or a subset of them, number their columns differently. Match columns across two such calls by leaf set, never by index.
+
 ### The export for our example
 
 Decoded — note the canonical side always excludes leaf 0 (`A`):
@@ -473,6 +492,7 @@ The shape to remember: **all the expensive work happens once per tree, and every
 | --- | --- | --- | --- |
 | `snapshots` | `Vec<InternSnap>` | `T × n_bip × 4 B` (+ `× 8 B` with lengths) | one tree = its `u32` IDs |
 | `clades` | `CladeTable` | `Σ size × 4 B` | which taxa each split names — **export only** |
+| `clade_refs` | `CladeRefs` | `T × n × 4 B + (e − n) × 12 B` | the same by reference — **`clade_format="clade_refs"` only**, in place of `clades` |
 | `leaf_names` | `Vec<String>` | `n` strings | alphabetical taxon names |
 
 ### Transient (built per tree, then dropped)
@@ -501,6 +521,8 @@ Not every path needs everything, and both extras cost real work:
 | any `*_with_snapshots_*` | ✓ | ✓ |
 | CLI | ✓ | ✓ |
 
+With `clade_format="clade_refs"` a `*_with_snapshots_*` call turns `bipartitions` off and asks the constructor for the clade references of Step 10 instead, so only one of the two tables is ever built.
+
 ---
 
 ## Where each piece lives in the source
@@ -517,6 +539,7 @@ Not every path needs everything, and both extras cost real work:
 | `distances/weighted.rs` | WRF / KF over dense columns plus posting lists |
 | `distances/layout.rs`, `postings.rs`, `boundary.rs`, `matrix.rs` | what both share: the column map, posting lists, the dense/posting cutoff, the symmetric fill |
 | `snapshot/clades.rs` | the export-only leaf-set table, and its packed ordering |
+| `snapshot/clade_refs.rs` | the clade reference table, the leaf-set table's stand-in for `clade_format="clade_refs"` |
 | `io/reader.rs` | NEXUS/Newick file reading, streamed a tree at a time: tree lines, TRANSLATE, burn-in |
 | `io/nexus.rs`, `annotations.rs`, `format.rs` | NEXUS primitives, `[&...]` stripping, format detection |
 | `io/load.rs`, `write.rs` | `read_trees`, `read_tree_file`, `write_matrix_tsv` |
