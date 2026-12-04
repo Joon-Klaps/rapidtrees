@@ -77,7 +77,8 @@ impl Snapshots {
         self.build_csr(true)
     }
 
-    /// Shared CSR builder; `lengths` is empty unless `with_lengths` is set.
+    /// Shared CSR builder; `lengths` is empty unless `with_lengths` is set and
+    /// the collection kept its branch lengths ([`Retain::lengths`](super::Retain::lengths)).
     pub(crate) fn build_csr(&self, with_lengths: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<usize>) {
         let (id_to_col, col_to_bip_id) = self.column_order();
         // Without a clade table (`Retain::bipartitions` off) there are no columns, as in the dense builders.
@@ -85,6 +86,8 @@ impl Snapshots {
             let row_offsets = vec![0u8; (self.snapshots.len() + 1) * size_of::<u64>()];
             return (row_offsets, Vec::new(), Vec::new(), col_to_bip_id);
         }
+        let with_lengths = with_lengths
+            && (self.snapshots.iter()).all(|snap| snap.lengths.len() == snap.n_splits());
         let row_lens: Vec<usize> = self.snapshots.iter().map(InternSnap::n_splits).collect();
         let n_entries: usize = row_lens.iter().sum();
         // Without lengths every tree gets an empty slice, so `snap.lengths` is never read.

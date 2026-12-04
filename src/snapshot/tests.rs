@@ -1713,3 +1713,20 @@ fn test_snapshots_from_newick_iter_uses_translate() {
     assert_eq!(snaps.len(), 2);
     assert_eq!(snaps.leaf_names, vec!["A", "B", "C", "D"]);
 }
+
+/// A collection that kept bipartitions but no branch lengths has none to
+/// export: asked for them, the CSR hands back its columns and an empty
+/// `lengths` rather than indexing lengths that were never stored.
+#[test]
+fn csr_asked_for_lengths_that_were_not_kept_leaves_them_empty() {
+    let trees = [
+        "((A:1,B:2):5,(C:3,D:4):6);",
+        "((A:7,C:8):9,(B:10,D:11):12);",
+    ];
+    let snaps = snaps_opts(&trees, false, false);
+
+    let (offsets, cols, lens, _) = snaps.build_sparse_branch_length_matrix();
+    assert_eq!(decode(&offsets, u64::from_ne_bytes), [0, 5, 10]);
+    assert_eq!(cols.len(), 10 * size_of::<u32>());
+    assert!(lens.is_empty());
+}
